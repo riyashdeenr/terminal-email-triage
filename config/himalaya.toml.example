@@ -1,0 +1,31 @@
+# Example Himalaya Configuration File (Gmail — v1)
+# Target location:
+#   Windows: %APPDATA%\himalaya\config.toml
+#   Kali:    ~/.config/himalaya/config.toml
+#
+# Do NOT store plaintext passwords in this file.
+# Configure `backend.auth.cmd` to fetch your Gmail App Password from your
+# OS secret store (Windows Credential Manager / secret-tool / pass / keyring),
+# or switch auth to OAuth2.
+
+[accounts.gmail]
+default = true
+email = "your-email@gmail.com"
+
+# IMAP Backend (Receiving)
+backend.type = "imap"
+backend.host = "imap.gmail.com"
+backend.port = 993
+backend.encryption = "tls"
+backend.login = "your-email@gmail.com"
+backend.auth.type = "password"
+backend.auth.cmd = "REPLACE_WITH_SECRET_STORE_COMMAND"
+
+# SMTP Backend (Sending — optional; omit if using read/triage-only)
+message.send.backend.type = "smtp"
+message.send.backend.host = "smtp.gmail.com"
+message.send.backend.port = 465
+message.send.backend.encryption = "tls"
+message.send.backend.login = "your-email@gmail.com"
+message.send.backend.auth.type = "password"
+message.send.backend.auth.cmd = "REPLACE_WITH_SECRET_STORE_COMMAND"

@@ -1,0 +1,18 @@
+# Secrets & OAuth tokens
+credentials.json
+token.json
+*.env
+.env
+
+# Runtime outputs
+quarantine/*
+!quarantine/.gitkeep
+.cache/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/

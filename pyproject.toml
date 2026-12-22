@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tetti"
+version = "0.1.0"
+description = "Terminal Email Triage & Threat Intelligence — offline-first, cross-platform CLI."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+tetti = "tetti.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

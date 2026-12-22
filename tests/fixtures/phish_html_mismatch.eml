@@ -1,0 +1,40 @@
+From: Security Alert <alert@bank.example>
+To: rei@rahmanr.com
+Subject: Account notice
+Date: Tue, 22 Dec 2026 12:00:00 +0800
+Authentication-Results: mx.google.com;
+       spf=pass smtp.mailfrom=alert@bank.example;
+       dkim=pass header.d=bank.example;
+       dmarc=pass header.from=bank.example
+Received: from smtp.bank.example (smtp.bank.example [198.51.100.77])
+        by mx.google.com with ESMTPS id qrs456
+        for <rei@rahmanr.com>; Tue, 22 Dec 2026 12:00:01 +0800
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="BOUNDARY123"
+
+--BOUNDARY123
+Content-Type: multipart/alternative; boundary="ALT123"
+
+--ALT123
+Content-Type: text/plain; charset="utf-8"
+
+Hello, please review your monthly statement in your portal.
+
+--ALT123
+Content-Type: text/html; charset="utf-8"
+
+<html><body>
+<p>Please sign in at <a href="https://evil-login.example/verify">https://bank.example</a>.</p>
+<p>Backup: <a href="https://pаypal.example/reset">Reset password</a></p>
+</body></html>
+
+--ALT123--
+
+--BOUNDARY123
+Content-Type: application/octet-stream; name="invoice.pdf.exe"
+Content-Disposition: attachment; filename="invoice.pdf.exe"
+Content-Transfer-Encoding: base64
+
+aGFybWxlc3MgdGVzdCBmaXh0dXJlCg==
+
+--BOUNDARY123--

@@ -1,0 +1,21 @@
+From: Alice <alice@example.org>
+To: rei@rahmanr.com
+Subject: Quarterly notes
+Date: Tue, 22 Dec 2026 10:00:00 +0800
+Return-Path: <alice@example.org>
+Authentication-Results: mx.google.com;
+       spf=pass smtp.mailfrom=alice@example.org;
+       dkim=pass header.d=example.org;
+       dmarc=pass (p=REJECT) header.from=example.org
+Received: from mail.example.org (mail.example.org [93.184.216.34])
+        by mx.google.com with ESMTPS id abc123
+        for <rei@rahmanr.com>; Tue, 22 Dec 2026 10:00:01 +0800
+Content-Type: text/plain; charset="utf-8"
+
+Hi Rei,
+
+Here are the notes from our call. No action needed.
+Reference: https://example.org/notes/q4
+
+Thanks,
+Alice

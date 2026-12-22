@@ -1,0 +1,22 @@
+From: HR Payroll <hr@company.example>
+Reply-To: claims@temp-box.example
+Return-Path: <bounce@mailer-99.example>
+To: rei@rahmanr.com
+Subject: URGENT: Confirm direct deposit
+Date: Tue, 22 Dec 2026 11:00:00 +0800
+Authentication-Results: mx.google.com;
+       spf=fail smtp.mailfrom=bounce@mailer-99.example;
+       dkim=none;
+       dmarc=fail (p=REJECT) header.from=company.example
+Authentication-Results: fake-relay.attacker.example;
+       spf=pass; dkim=pass; dmarc=pass
+Received: from bad-sender.example (unknown [185.220.101.1])
+        by mx.google.com with ESMTP id xyz789
+        for <rei@rahmanr.com>; Tue, 22 Dec 2026 11:00:02 +0800
+Received: from forged-trusted.example (forged [45.33.32.156])
+        by relay.example with SMTP; Tue, 22 Dec 2026 10:59:00 +0800
+Content-Type: text/plain; charset="utf-8"
+
+Immediate action required!
+Verify now at https://payro1l-verify.xyz/login?uid=12345
+Or visit backup-login.ru/confirm right away.
