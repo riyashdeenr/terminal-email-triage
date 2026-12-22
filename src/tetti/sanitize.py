@@ -6,7 +6,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from html.parser import HTMLParser
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlsplit, urlunsplit
 
 # Strip OSC sequences (including OSC 8 clickable links), DCS/PM/APC, and CSI ANSI codes
 _OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -22,6 +22,35 @@ _BARE_DOMAIN_RE = re.compile(
 )
 
 
+_TRACKING_PARAM_PREFIXES = ("utm_", "mc_", "trk", "ga_", "pk_")
+_TRACKING_PARAM_NAMES = frozenset(
+    {
+        "fbclid",
+        "gclid",
+        "dclid",
+        "msclkid",
+        "twclid",
+        "yclid",
+        "lipi",
+        "midtoken",
+        "midsig",
+        "eid",
+        "loid",
+        "mkt_tok",
+        "s_kwcid",
+        "vero_id",
+        "oly_anon_id",
+        "oly_enc_id",
+        "_hsenc",
+        "_hsmi",
+        "hsctatracking",
+        "igshid",
+    }
+)
+_PIXEL_PATH_RE = re.compile(r"(?i)(?:pixel|beacon|/open\b|track|1x1|/t\.gif|/o\.gif|wf/open)")
+_CSS_EXT_URL_RE = re.compile(r"(?i)(?:@import\s+['\"]?https?://|url\(\s*['\"]?https?://)")
+
+
 @dataclass(frozen=True)
 class LinkFinding:
     anchor_text: str
@@ -29,6 +58,63 @@ class LinkFinding:
     href_raw_host: str
     suspicious: bool
     reason: str
+    tracking_param_count: int = 0
+    is_redirector: bool = False
+
+
+@dataclass(frozen=True)
+class PrivacyShield:
+    remote_images: int = 0
+    likely_pixels: int = 0
+    external_css: int = 0
+    total_links: int = 0
+    tracked_links: int = 0
+    tracking_params_hidden: int = 0
+    redirectors: int = 0
+
+
+def _is_tracking_param(name: str) -> bool:
+    low = name.lower()
+    if low in _TRACKING_PARAM_NAMES:
+        return True
+    return any(low.startswith(prefix) for prefix in _TRACKING_PARAM_PREFIXES)
+
+
+def _has_embedded_url_param(query: str) -> bool:
+    for _, val in parse_qsl(query, keep_blank_values=True):
+        decoded = unquote(val)
+        if re.match(r"(?i)^https?://", decoded):
+            return True
+    return False
+
+
+def format_url_for_display(url: str, *, full_urls: bool = False) -> tuple[str, int]:
+    """Defang a URL and optionally collapse known tracking query parameters.
+
+    Returns (display_string, hidden_tracking_param_count).
+    """
+    if not url or not _URL_RE.match(url):
+        return defang_url(url), 0
+
+    parts = urlsplit(url)
+    pairs = parse_qsl(parts.query, keep_blank_values=True)
+    if not pairs:
+        return defang_url(url), 0
+
+    kept: list[tuple[str, str]] = []
+    hidden = 0
+    for k, v in pairs:
+        if _is_tracking_param(k):
+            hidden += 1
+        else:
+            kept.append((k, v))
+
+    if full_urls or hidden == 0:
+        return defang_url(url), hidden
+
+    rebuilt = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(kept), parts.fragment))
+    label = "param" if hidden == 1 else "params"
+    return f"{defang_url(rebuilt)}  [+{hidden} tracking {label}]", hidden
 
 
 def strip_ansi(text: str) -> str:
@@ -100,27 +186,57 @@ class _LinkExtractor(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.links: list[tuple[str, str]] = []
+        self.remote_images: int = 0
+        self.likely_pixels: int = 0
+        self.external_css: int = 0
         self._in_a = False
+        self._in_style = False
         self._current_href = ""
         self._current_text: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag.lower() == "a":
-            href = ""
-            for k, v in attrs:
-                if k.lower() == "href" and v:
-                    href = v.strip()
-                    break
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+
+        # Check inline CSS for remote loads
+        style_attr = attr_map.get("style", "")
+        if style_attr:
+            self.external_css += len(_CSS_EXT_URL_RE.findall(style_attr))
+
+        if t == "style":
+            self._in_style = True
+            return
+
+        if t == "img":
+            src = attr_map.get("src", "").strip()
+            if re.match(r"(?i)^https?://", src):
+                self.remote_images += 1
+                width = attr_map.get("width", "").strip().lower().removesuffix("px")
+                height = attr_map.get("height", "").strip().lower().removesuffix("px")
+                tiny = (width in {"0", "1"}) or (height in {"0", "1"})
+                hidden_style = "display:none" in style_attr.lower().replace(" ", "") or "visibility:hidden" in style_attr.lower().replace(" ", "")
+                pixel_path = bool(_PIXEL_PATH_RE.search(src))
+                if tiny or hidden_style or pixel_path:
+                    self.likely_pixels += 1
+            return
+
+        if t == "a":
+            href = attr_map.get("href", "").strip()
             self._in_a = True
             self._current_href = href
             self._current_text = []
 
     def handle_data(self, data: str) -> None:
+        if self._in_style:
+            self.external_css += len(_CSS_EXT_URL_RE.findall(data))
         if self._in_a:
             self._current_text.append(data)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag.lower() == "a" and self._in_a:
+        t = tag.lower()
+        if t == "style":
+            self._in_style = False
+        elif t == "a" and self._in_a:
             text = " ".join("".join(self._current_text).split())
             if self._current_href:
                 self.links.append((text, self._current_href))
@@ -129,10 +245,14 @@ class _LinkExtractor(HTMLParser):
             self._current_text = []
 
 
-def audit_html_links(html: str) -> tuple[list[LinkFinding], list[str]]:
-    """Parse HTML strictly offline to detect deceptive anchor-vs-href mismatches and homographs."""
+def audit_html_links(
+    html: str,
+    *,
+    full_urls: bool = False,
+) -> tuple[list[LinkFinding], list[str], PrivacyShield]:
+    """Parse HTML strictly offline for link mismatches, homographs, and tracker counts."""
     if not html:
-        return [], []
+        return [], [], PrivacyShield()
 
     parser = _LinkExtractor()
     parser.feed(html)
@@ -140,13 +260,23 @@ def audit_html_links(html: str) -> tuple[list[LinkFinding], list[str]]:
 
     findings: list[LinkFinding] = []
     homograph_warnings: list[str] = []
+    tracked_links = 0
+    total_hidden_params = 0
+    redirectors = 0
 
     for anchor, href in parser.links:
         clean_anchor = strip_ansi(anchor)
         clean_href = strip_ansi(href)
         parsed = urlparse(clean_href)
         href_host = (parsed.hostname or "").lower()
-        defanged = defang_url(clean_href)
+        display_href, hidden_count = format_url_for_display(clean_href, full_urls=full_urls)
+        is_redirector = _has_embedded_url_param(parsed.query)
+
+        if hidden_count > 0:
+            tracked_links += 1
+            total_hidden_params += hidden_count
+        if is_redirector:
+            redirectors += 1
 
         hw = detect_homographs(href_host)
         homograph_warnings.extend(hw)
@@ -158,7 +288,7 @@ def audit_html_links(html: str) -> tuple[list[LinkFinding], list[str]]:
             suspicious = True
             reasons.append("homograph/punycode host")
 
-        # Check if anchor text looks like a URL/domain pointing elsewhere
+        # Always run mismatch check against the raw host, never the collapsed display string
         anchor_url_match = _URL_RE.search(clean_anchor)
         anchor_domain_match = _BARE_DOMAIN_RE.search(clean_anchor)
         claimed_host = ""
@@ -176,14 +306,25 @@ def audit_html_links(html: str) -> tuple[list[LinkFinding], list[str]]:
         findings.append(
             LinkFinding(
                 anchor_text=defang_text(clean_anchor) if clean_anchor else "(empty)",
-                href_defanged=defanged,
+                href_defanged=display_href,
                 href_raw_host=href_host,
                 suspicious=suspicious,
                 reason="; ".join(reasons),
+                tracking_param_count=hidden_count,
+                is_redirector=is_redirector,
             )
         )
 
-    return findings, sorted(set(homograph_warnings))
+    shield = PrivacyShield(
+        remote_images=parser.remote_images,
+        likely_pixels=parser.likely_pixels,
+        external_css=parser.external_css,
+        total_links=len(findings),
+        tracked_links=tracked_links,
+        tracking_params_hidden=total_hidden_params,
+        redirectors=redirectors,
+    )
+    return findings, sorted(set(homograph_warnings)), shield
 
 
 def extract_urls_and_homographs(text: str) -> list[str]:

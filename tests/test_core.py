@@ -45,7 +45,7 @@ class TestTettiCore(unittest.TestCase):
         parsed = load_eml(FIXTURES / "phish_html_mismatch.eml")
         self.assertEqual(len(parsed.attachments), 1)
         self.assertEqual(parsed.attachments[0].filename, "invoice.pdf.exe")
-        links, homographs = audit_html_links(parsed.text_html)
+        links, homographs, _ = audit_html_links(parsed.text_html)
         self.assertEqual(len(links), 2)
         self.assertTrue(links[0].suspicious)
         self.assertIn("bank.example", links[0].reason)

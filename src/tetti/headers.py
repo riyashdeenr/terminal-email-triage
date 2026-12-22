@@ -34,6 +34,7 @@ class HeaderReport:
     dmarc: str = "MISSING"
     origin_ip: str | None = None
     origin_received_hop: str | None = None
+    forwarded_via: str | None = None
     flags: list[str] = field(default_factory=list)
 
 
@@ -114,8 +115,16 @@ def analyze_headers(
         else:
             report.flags.append(f"REPLY_TO_ADDRESS_DIFFERS ({from_addr} != {reply_to_addr})")
 
+    # Detect known SRS/forwarding rewrite patterns (e.g. Cloudflare Email Routing)
+    if return_path_addr.startswith("cfbounces+"):
+        report.forwarded_via = f"Cloudflare Email Routing ({ret_dom})"
+
     if return_path_addr and from_dom and ret_dom and ret_dom != from_dom:
-        report.flags.append(f"RETURN_PATH_DOMAIN_MISMATCH ({from_dom} != {ret_dom})")
+        if report.forwarded_via:
+            # Expected rewrite during forwarding — don't raise a spoofing mismatch flag
+            pass
+        else:
+            report.flags.append(f"RETURN_PATH_DOMAIN_MISMATCH ({from_dom} != {ret_dom})")
 
     # 2. Authentication-Results: trust ONLY the top-most header matching authserv-id
     auth_headers = msg.get_all("Authentication-Results", [])

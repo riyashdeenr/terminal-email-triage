@@ -36,9 +36,10 @@ def _analyze_all(
     *,
     do_check_ip: bool = False,
     do_check_url: bool = False,
+    full_urls: bool = False,
 ):
     h = analyze_headers(parsed.msg, trusted_authserv_id=trusted_authserv_id)
-    html_links, html_homographs = audit_html_links(parsed.text_html)
+    html_links, html_homographs, shield = audit_html_links(parsed.text_html, full_urls=full_urls)
     plain_homographs = extract_urls_and_homographs(parsed.text_plain)
     all_homographs = sorted(set(html_homographs + plain_homographs))
 
@@ -68,7 +69,7 @@ def _analyze_all(
             res = check_url(raw_url)
             intel_lines.append(f"  - URL {defang_url(stripped)} ({res.provider}): {res.summary}")
 
-    return h, flags, html_links, intel_lines
+    return h, flags, html_links, intel_lines, shield
 
 
 def format_report(
@@ -77,15 +78,17 @@ def format_report(
     *,
     do_check_ip: bool = False,
     do_check_url: bool = False,
+    full_urls: bool = False,
 ) -> str:
     """Return plain-text triage report (kept stable for tests and `--plain`)."""
-    h, flags, html_links, intel_lines = _analyze_all(
+    h, flags, html_links, intel_lines, shield = _analyze_all(
         parsed,
         trusted_authserv_id,
         do_check_ip=do_check_ip,
         do_check_url=do_check_url,
+        full_urls=full_urls,
     )
-    return render_plain_report(parsed, h, flags, html_links, intel_lines)
+    return render_plain_report(parsed, h, flags, html_links, intel_lines, shield=shield)
 
 
 def _emit_report(parsed: ParsedMessage, args: argparse.Namespace) -> None:
@@ -96,16 +99,18 @@ def _emit_report(parsed: ParsedMessage, args: argparse.Namespace) -> None:
                 trusted_authserv_id=args.trusted_authserv,
                 do_check_ip=args.check_ip,
                 do_check_url=args.check_url,
+                full_urls=args.full_urls,
             )
         )
         return
-    h, flags, html_links, intel_lines = _analyze_all(
+    h, flags, html_links, intel_lines, shield = _analyze_all(
         parsed,
         args.trusted_authserv,
         do_check_ip=args.check_ip,
         do_check_url=args.check_url,
+        full_urls=args.full_urls,
     )
-    print_rich_report(parsed, h, flags, html_links, intel_lines)
+    print_rich_report(parsed, h, flags, html_links, intel_lines, shield=shield)
 
 
 def _cmd_list(query: str, max_results: int) -> int:
@@ -162,6 +167,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--eml", metavar="PATH", help="Triage a local .eml file offline.")
     parser.add_argument("--plain", action="store_true", help="Disable styled rich panels (plain text).")
+    parser.add_argument("--full-urls", action="store_true", help="Show full tracking query strings in link audit.")
     parser.add_argument(
         "--trusted-authserv",
         default=DEFAULT_TRUSTED_AUTHSERV_ID,

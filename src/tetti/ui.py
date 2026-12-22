@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from tetti.headers import HeaderReport
 from tetti.sanitize import (
     LinkFinding,
+    PrivacyShield,
     clean_body_whitespace,
     defang_text,
     strip_ansi,
@@ -137,12 +138,34 @@ def print_envelope_table(envelopes: list[EnvelopeSummary], query: str) -> None:
     )
 
 
+def _shield_summary_text(shield: PrivacyShield) -> str:
+    parts: list[str] = []
+    if shield.remote_images:
+        px = f" ({shield.likely_pixels} likely pixel{'s' if shield.likely_pixels != 1 else ''})" if shield.likely_pixels else ""
+        parts.append(f"{shield.remote_images} remote img{'s' if shield.remote_images != 1 else ''} NOT fetched{px}")
+    if shield.external_css:
+        parts.append(f"{shield.external_css} external CSS load{'s' if shield.external_css != 1 else ''} blocked")
+    if shield.total_links:
+        parts.append(f"{shield.total_links} link{'s' if shield.total_links != 1 else ''} defanged")
+    if shield.tracking_params_hidden:
+        parts.append(
+            f"{shield.tracking_params_hidden} tracking param{'s' if shield.tracking_params_hidden != 1 else ''} "
+            f"across {shield.tracked_links} link{'s' if shield.tracked_links != 1 else ''}"
+        )
+    if shield.redirectors:
+        parts.append(f"{shield.redirectors} redirector{'s' if shield.redirectors != 1 else ''} flagged")
+    if not parts:
+        return "0 remote imgs / trackers detected  |  0 bytes leaked"
+    return "  |  ".join(parts)
+
+
 def render_plain_report(
     parsed: ParsedMessage,
     h: HeaderReport,
     flags: list[str],
     html_links: list[LinkFinding],
     intel_lines: list[str],
+    shield: PrivacyShield | None = None,
 ) -> str:
     """Plain-text report formatter (used by tests and non-rich fallback)."""
     lines: list[str] = [
@@ -154,18 +177,27 @@ def render_plain_report(
         f"  From:        {strip_ansi(h.from_raw)}",
         f"  Reply-To:    {strip_ansi(h.reply_to_raw) or '(none)'}",
         f"  Return-Path: {strip_ansi(h.return_path_raw) or '(none)'}",
+    ]
+    if h.forwarded_via:
+        lines.append(f"  Forwarded:   {strip_ansi(h.forwarded_via)}")
+    lines.extend([
         f"  Auth Server: {h.trusted_authserv_id} ({'found' if h.auth_header_found else 'NOT found'})",
         f"  SPF / DKIM / DMARC: {h.spf} / {h.dkim} / {h.dmarc}",
         "  Note: PASS proves domain control only, not benign intent.",
         f"  Origin IP:   {h.origin_ip or '(not determined)'}",
         "",
         "[FLAGS]",
-    ]
+    ])
     if flags:
         for flag in flags:
             lines.append(f"  [!] {strip_ansi(flag)}")
     else:
         lines.append("  (none)")
+
+    if shield is not None:
+        lines.append("")
+        lines.append("[PRIVACY SHIELD]")
+        lines.append(f"  {_shield_summary_text(shield)}")
 
     if intel_lines:
         lines.append("")
@@ -207,10 +239,11 @@ def print_rich_report(
     flags: list[str],
     html_links: list[LinkFinding],
     intel_lines: list[str],
+    shield: PrivacyShield | None = None,
 ) -> None:
     """Render a retro-hacker triage report using `rich` panels."""
     if not _HAS_RICH:
-        print(render_plain_report(parsed, h, flags, html_links, intel_lines))
+        print(render_plain_report(parsed, h, flags, html_links, intel_lines, shield=shield))
         return
 
     console = Console()
@@ -233,6 +266,8 @@ def print_rich_report(
     grid.add_row("FROM", Text(strip_ansi(h.from_raw), style=C_CYAN))
     grid.add_row("REPLY-TO", strip_ansi(h.reply_to_raw) or Text("(none)", style=C_DIM))
     grid.add_row("RETURN-PATH", strip_ansi(h.return_path_raw) or Text("(none)", style=C_DIM))
+    if h.forwarded_via:
+        grid.add_row("FORWARDED", Text(strip_ansi(h.forwarded_via), style=C_AMBER))
 
     auth_line = Text()
     auth_line.append("SPF ", style=C_DIM)
@@ -281,6 +316,21 @@ def print_rich_report(
         )
     )
 
+    # Privacy Shield panel
+    if shield is not None:
+        shield_text = Text(_shield_summary_text(shield), style=f"bold {C_CYAN}")
+        shield_border = C_AMBER if (shield.likely_pixels or shield.redirectors) else C_CYAN
+        console.print(
+            Panel(
+                shield_text,
+                title=f"[bold {C_CYAN}]PRIVACY SHIELD (OFFLINE)[/]",
+                title_align="left",
+                box=box.SQUARE,
+                border_style=shield_border,
+                padding=(0, 1),
+            )
+        )
+
     # Opt-in Threat Intel panel
     if intel_lines:
         console.print(
@@ -320,7 +370,9 @@ def print_rich_report(
         for i, link in enumerate(html_links):
             if i:
                 link_text.append("\n")
-            if link.suspicious:
+            if link.is_redirector:
+                link_text.append("[REDIR] ", style=f"bold {C_AMBER}")
+            elif link.suspicious:
                 link_text.append("[SUSP] ", style=f"bold {C_RED}")
             else:
                 link_text.append("[LINK] ", style=C_DIM)
@@ -358,5 +410,5 @@ def print_rich_report(
         )
     )
     console.print(
-        Text("  PASS proves domain control only, not benign intent.  |  --check-ip / --check-url for opt-in intel.", style=C_DIM)
+        Text("  PASS proves domain control only, not benign intent.  |  --full-urls  --check-ip  --check-url", style=C_DIM)
     )
