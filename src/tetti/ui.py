@@ -1,0 +1,362 @@
+"""Retro-hacker styled terminal UI helpers for TETTI (using `rich`).
+
+Falls back cleanly to plain text if `rich` is unavailable (e.g. minimal offline env).
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from tetti.headers import HeaderReport
+from tetti.sanitize import (
+    LinkFinding,
+    clean_body_whitespace,
+    defang_text,
+    strip_ansi,
+)
+from tetti.sources.eml_file import ParsedMessage
+
+if TYPE_CHECKING:
+    from tetti.intel import IntelResult
+    from tetti.sources.gmail_api import EnvelopeSummary
+
+try:
+    from rich import box
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.text import Text
+
+    _HAS_RICH = True
+except ImportError:
+    _HAS_RICH = False
+
+
+# Retro-hacker palette: phosphor green, amber, cyan, crisp red
+C_GREEN = "bright_green"
+C_CYAN = "bright_cyan"
+C_AMBER = "yellow"
+C_RED = "bright_red"
+C_DIM = "dim"
+C_BORDER = "green"
+
+
+def _status_style(value: str) -> str:
+    upper = value.upper()
+    if upper == "PASS":
+        return f"bold {C_GREEN}"
+    if upper in {"FAIL", "SOFTFAIL"}:
+        return f"bold {C_RED}"
+    if upper in {"NONE", "MISSING", "NEUTRAL"}:
+        return C_AMBER
+    return C_CYAN
+
+
+def _flag_style(flag: str) -> str:
+    upper = flag.upper()
+    if any(k in upper for k in ("FAIL", "HOMOGRAPH", "PUNYCODE", "MISMATCH")):
+        return f"bold {C_RED}"
+    if any(k in upper for k in ("UNTRUSTED", "UNVERIFIED", "NO_TRUSTED")):
+        return C_AMBER
+    return C_AMBER
+
+
+def _risk_badge(flags: list[str], spf: str, dmarc: str) -> tuple[str, str]:
+    joined = " ".join(flags).upper()
+    if any(k in joined for k in ("HOMOGRAPH", "PUNYCODE", "HTML_LINK_MISMATCH", "DMARC_FAIL", "SPF_FAIL")) or dmarc == "FAIL" or spf == "FAIL":
+        return "ELEVATED RISK", f"bold {C_RED}"
+    if flags:
+        return "REVIEW FLAGS", f"bold {C_AMBER}"
+    return "CLEAR (VERIFY INTENT)", f"bold {C_GREEN}"
+
+
+def print_envelope_table(envelopes: list[EnvelopeSummary], query: str) -> None:
+    """Render Gmail inbox / search results in a crisp retro-hacker table."""
+    if not _HAS_RICH:
+        if not envelopes:
+            print("(no matching messages)")
+            return
+        print(f"{'ID':<18} {'F':<3} {'FROM':<32} {'SUBJECT'}")
+        print("-" * 92)
+        for env in envelopes:
+            flag = "@" if env.has_attachment else " "
+            flag = ("*" if "UNREAD" in env.label_ids else " ") + flag
+            print(
+                f"{env.message_id:<18} {flag:<3} {strip_ansi(env.sender)[:30]:<32} {strip_ansi(env.subject)[:45]}"
+            )
+        return
+
+    console = Console()
+    header = Text()
+    header.append("[ TETTI ]", style=f"bold {C_GREEN}")
+    header.append(" :: ", style=C_DIM)
+    header.append(f"query=\"{strip_ansi(query)}\"", style=C_CYAN)
+    header.append(f" :: {len(envelopes)} hit(s)", style=C_DIM)
+    console.print(header)
+
+    if not envelopes:
+        console.print(Panel("No matching messages.", border_style=C_AMBER, box=box.SQUARE))
+        return
+
+    table = Table(
+        box=box.SQUARE,
+        border_style=C_BORDER,
+        header_style=f"bold {C_GREEN}",
+        show_lines=False,
+        pad_edge=True,
+        expand=False,
+    )
+    table.add_column("ID", style=C_CYAN, no_wrap=True)
+    table.add_column("FL", style=C_AMBER, no_wrap=True, width=2)
+    table.add_column("FROM", max_width=32, overflow="ellipsis")
+    table.add_column("SUBJECT", max_width=52, overflow="ellipsis")
+
+    for env in envelopes:
+        is_unread = "UNREAD" in env.label_ids
+        fl = ("*" if is_unread else " ") + ("@" if env.has_attachment else " ")
+        subj_style = f"bold white" if is_unread else ""
+        table.add_row(
+            env.message_id,
+            fl,
+            strip_ansi(env.sender),
+            Text(strip_ansi(env.subject), style=subj_style),
+        )
+
+    console.print(table)
+    console.print(
+        Text.assemble(
+            ("  [*] ", C_AMBER),
+            ("unread   ", C_DIM),
+            ("[@] ", C_AMBER),
+            ("attachment   ", C_DIM),
+            ("next: ", C_DIM),
+            ("tetti <ID>", C_CYAN),
+            ("   search: ", C_DIM),
+            ("tetti search \"from:...\"", C_CYAN),
+        )
+    )
+
+
+def render_plain_report(
+    parsed: ParsedMessage,
+    h: HeaderReport,
+    flags: list[str],
+    html_links: list[LinkFinding],
+    intel_lines: list[str],
+) -> str:
+    """Plain-text report formatter (used by tests and non-rich fallback)."""
+    lines: list[str] = [
+        f"=== TETTI TRIAGE REPORT | {strip_ansi(parsed.message_id)} ===",
+        "",
+        "[HEADERS & AUTH]",
+        f"  Subject:     {strip_ansi(h.subject)}",
+        f"  Date:        {strip_ansi(h.date)}",
+        f"  From:        {strip_ansi(h.from_raw)}",
+        f"  Reply-To:    {strip_ansi(h.reply_to_raw) or '(none)'}",
+        f"  Return-Path: {strip_ansi(h.return_path_raw) or '(none)'}",
+        f"  Auth Server: {h.trusted_authserv_id} ({'found' if h.auth_header_found else 'NOT found'})",
+        f"  SPF / DKIM / DMARC: {h.spf} / {h.dkim} / {h.dmarc}",
+        "  Note: PASS proves domain control only, not benign intent.",
+        f"  Origin IP:   {h.origin_ip or '(not determined)'}",
+        "",
+        "[FLAGS]",
+    ]
+    if flags:
+        for flag in flags:
+            lines.append(f"  [!] {strip_ansi(flag)}")
+    else:
+        lines.append("  (none)")
+
+    if intel_lines:
+        lines.append("")
+        lines.append("[THREAT INTEL — OPT-IN]")
+        lines.extend(intel_lines)
+
+    lines.append("")
+    lines.append("[ATTACHMENTS — NOT WRITTEN TO DISK]")
+    if parsed.attachments:
+        for att in parsed.attachments:
+            lines.append(
+                f"  - [{att.attachment_id}] {strip_ansi(att.filename)} ({att.content_type}, {att.size_bytes} bytes)"
+            )
+    else:
+        lines.append("  (none)")
+
+    if html_links:
+        lines.append("")
+        lines.append("[HTML LINK AUDIT — OFFLINE]")
+        for link in html_links:
+            tag = "[SUSPICIOUS] " if link.suspicious else ""
+            extra = f"  <-- {link.reason}" if link.reason else ""
+            lines.append(f"  - {tag}{link.anchor_text} -> {link.href_defanged}{extra}")
+
+    lines.append("")
+    lines.append("[SANITIZED BODY — DEFANGED]")
+    if parsed.text_plain:
+        lines.append(clean_body_whitespace(defang_text(parsed.text_plain)))
+    elif parsed.text_html:
+        lines.append("(no text/plain part; HTML was NOT rendered — see [HTML LINK AUDIT] above)")
+    else:
+        lines.append("(empty body)")
+    return "\n".join(lines)
+
+
+def print_rich_report(
+    parsed: ParsedMessage,
+    h: HeaderReport,
+    flags: list[str],
+    html_links: list[LinkFinding],
+    intel_lines: list[str],
+) -> None:
+    """Render a retro-hacker triage report using `rich` panels."""
+    if not _HAS_RICH:
+        print(render_plain_report(parsed, h, flags, html_links, intel_lines))
+        return
+
+    console = Console()
+    badge_text, badge_style = _risk_badge(flags, h.spf, h.dmarc)
+
+    # Top banner
+    banner = Text()
+    banner.append("[ TETTI ] ", style=f"bold {C_GREEN}")
+    banner.append(strip_ansi(parsed.message_id), style=C_CYAN)
+    banner.append("  |  ", style=C_DIM)
+    banner.append(badge_text, style=badge_style)
+    console.print(Panel(banner, box=box.SQUARE, border_style=C_BORDER, padding=(0, 1)))
+
+    # Headers & Auth grid
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column(style=C_DIM, no_wrap=True)
+    grid.add_column()
+    grid.add_row("SUBJECT", Text(strip_ansi(h.subject), style="bold white"))
+    grid.add_row("DATE", strip_ansi(h.date))
+    grid.add_row("FROM", Text(strip_ansi(h.from_raw), style=C_CYAN))
+    grid.add_row("REPLY-TO", strip_ansi(h.reply_to_raw) or Text("(none)", style=C_DIM))
+    grid.add_row("RETURN-PATH", strip_ansi(h.return_path_raw) or Text("(none)", style=C_DIM))
+
+    auth_line = Text()
+    auth_line.append("SPF ", style=C_DIM)
+    auth_line.append(h.spf, style=_status_style(h.spf))
+    auth_line.append("  |  DKIM ", style=C_DIM)
+    auth_line.append(h.dkim, style=_status_style(h.dkim))
+    auth_line.append("  |  DMARC ", style=C_DIM)
+    auth_line.append(h.dmarc, style=_status_style(h.dmarc))
+    auth_line.append(f"   ({h.trusted_authserv_id})", style=C_DIM)
+    grid.add_row("AUTH", auth_line)
+    grid.add_row(
+        "ORIGIN IP",
+        Text(h.origin_ip, style=f"bold {C_CYAN}") if h.origin_ip else Text("(not determined)", style=C_DIM),
+    )
+    console.print(
+        Panel(
+            grid,
+            title=f"[bold {C_GREEN}]HEADERS & AUTH[/]",
+            title_align="left",
+            box=box.SQUARE,
+            border_style=C_BORDER,
+            padding=(0, 1),
+        )
+    )
+
+    # Flags panel
+    if flags:
+        flag_text = Text()
+        for i, flag in enumerate(flags):
+            if i:
+                flag_text.append("\n")
+            flag_text.append("[!] ", style=_flag_style(flag))
+            flag_text.append(strip_ansi(flag), style=_flag_style(flag))
+        flag_border = C_RED if "ELEVATED" in badge_text else C_AMBER
+    else:
+        flag_text = Text("No heuristic flags raised.", style=C_GREEN)
+        flag_border = C_GREEN
+    console.print(
+        Panel(
+            flag_text,
+            title=f"[bold {C_GREEN}]FLAGS[/]",
+            title_align="left",
+            box=box.SQUARE,
+            border_style=flag_border,
+            padding=(0, 1),
+        )
+    )
+
+    # Opt-in Threat Intel panel
+    if intel_lines:
+        console.print(
+            Panel(
+                "\n".join(line.strip() for line in intel_lines),
+                title=f"[bold {C_CYAN}]THREAT INTEL (OPT-IN)[/]",
+                title_align="left",
+                box=box.SQUARE,
+                border_style=C_CYAN,
+                padding=(0, 1),
+            )
+        )
+
+    # Attachments panel
+    if parsed.attachments:
+        att_text = Text()
+        for i, att in enumerate(parsed.attachments):
+            if i:
+                att_text.append("\n")
+            att_text.append(f"[{att.attachment_id}] ", style=C_AMBER)
+            att_text.append(strip_ansi(att.filename), style="bold white")
+            att_text.append(f"  ({att.content_type}, {att.size_bytes} bytes)", style=C_DIM)
+        console.print(
+            Panel(
+                att_text,
+                title=f"[bold {C_AMBER}]ATTACHMENTS (NOT WRITTEN TO DISK)[/]",
+                title_align="left",
+                box=box.SQUARE,
+                border_style=C_AMBER,
+                padding=(0, 1),
+            )
+        )
+
+    # Offline HTML Link Audit panel
+    if html_links:
+        link_text = Text()
+        for i, link in enumerate(html_links):
+            if i:
+                link_text.append("\n")
+            if link.suspicious:
+                link_text.append("[SUSP] ", style=f"bold {C_RED}")
+            else:
+                link_text.append("[LINK] ", style=C_DIM)
+            link_text.append(link.anchor_text, style="white")
+            link_text.append(" -> ", style=C_DIM)
+            link_text.append(link.href_defanged, style=C_RED if link.suspicious else C_CYAN)
+            if link.reason:
+                link_text.append(f"\n       └─ {link.reason}", style=C_RED)
+        console.print(
+            Panel(
+                link_text,
+                title=f"[bold {C_GREEN}]HTML LINK AUDIT (OFFLINE)[/]",
+                title_align="left",
+                box=box.SQUARE,
+                border_style=C_BORDER,
+                padding=(0, 1),
+            )
+        )
+
+    # Sanitized Body panel
+    if parsed.text_plain:
+        body = clean_body_whitespace(defang_text(parsed.text_plain))
+    elif parsed.text_html:
+        body = "(no text/plain part; HTML was NOT rendered — see [HTML LINK AUDIT] above)"
+    else:
+        body = "(empty body)"
+    console.print(
+        Panel(
+            Text(body),
+            title=f"[bold {C_GREEN}]SANITIZED BODY (DEFANGED)[/]",
+            title_align="left",
+            box=box.SQUARE,
+            border_style=C_BORDER,
+            padding=(0, 1),
+        )
+    )
+    console.print(
+        Text("  PASS proves domain control only, not benign intent.  |  --check-ip / --check-url for opt-in intel.", style=C_DIM)
+    )

@@ -203,3 +203,21 @@ def extract_raw_urls(text: str) -> list[str]:
         if url not in seen:
             seen.append(url)
     return seen
+
+
+def clean_body_whitespace(text: str) -> str:
+    """Collapse ugly HTML-to-plain runs of spaces and excess blank lines."""
+    if not text:
+        return ""
+    lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in text.replace("\r\n", "\n").splitlines()]
+    collapsed: list[str] = []
+    blank_run = 0
+    for line in lines:
+        if not line:
+            blank_run += 1
+            if blank_run <= 1:
+                collapsed.append("")
+        else:
+            blank_run = 0
+            collapsed.append(line)
+    return "\n".join(collapsed).strip()

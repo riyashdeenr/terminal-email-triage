@@ -13,7 +13,6 @@ from tetti.headers import DEFAULT_TRUSTED_AUTHSERV_ID, analyze_headers
 from tetti.intel import check_hash, check_ip, check_url, strip_url_for_lookup
 from tetti.sanitize import (
     audit_html_links,
-    defang_text,
     defang_url,
     extract_raw_urls,
     extract_urls_and_homographs,
@@ -21,6 +20,7 @@ from tetti.sanitize import (
 )
 from tetti.sources.eml_file import ParsedMessage, load_eml
 from tetti.sources.gmail_api import GmailSource
+from tetti.ui import print_envelope_table, print_rich_report, render_plain_report
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -30,14 +30,13 @@ def _safe_filename(name: str) -> str:
     return cleaned or "attachment.bin"
 
 
-def format_report(
+def _analyze_all(
     parsed: ParsedMessage,
     trusted_authserv_id: str,
     *,
     do_check_ip: bool = False,
     do_check_url: bool = False,
-) -> str:
-    """Render a sanitized triage report. External intel runs ONLY when opted in."""
+):
     h = analyze_headers(parsed.msg, trusted_authserv_id=trusted_authserv_id)
     html_links, html_homographs = audit_html_links(parsed.text_html)
     plain_homographs = extract_urls_and_homographs(parsed.text_plain)
@@ -49,98 +48,70 @@ def format_report(
         if link.suspicious:
             flags.append(f"HTML_LINK_MISMATCH ({link.reason})")
 
-    lines: list[str] = [
-        f"=== TETTI TRIAGE REPORT | {strip_ansi(parsed.message_id)} ===",
-        "",
-        "[HEADERS & AUTH]",
-        f"  Subject:     {strip_ansi(h.subject)}",
-        f"  Date:        {strip_ansi(h.date)}",
-        f"  From:        {strip_ansi(h.from_raw)}",
-        f"  Reply-To:    {strip_ansi(h.reply_to_raw) or '(none)'}",
-        f"  Return-Path: {strip_ansi(h.return_path_raw) or '(none)'}",
-        f"  Auth Server: {h.trusted_authserv_id} ({'found' if h.auth_header_found else 'NOT found'})",
-        f"  SPF / DKIM / DMARC: {h.spf} / {h.dkim} / {h.dmarc}",
-        "  Note: PASS proves domain control only, not benign intent.",
-        f"  Origin IP:   {h.origin_ip or '(not determined)'}",
-        "",
-        "[FLAGS]",
-    ]
-
-    if flags:
-        for flag in flags:
-            lines.append(f"  [!] {strip_ansi(flag)}")
-    else:
-        lines.append("  (none)")
-
-    if do_check_ip or do_check_url:
-        lines.append("")
-        lines.append("[THREAT INTEL — OPT-IN]")
-        if do_check_ip:
-            if h.origin_ip:
-                for res in check_ip(h.origin_ip):
-                    lines.append(f"  - IP {res.indicator} ({res.provider}): {res.summary}")
-            else:
-                lines.append("  - IP: (no verified origin IP to query)")
-        if do_check_url:
-            raw_urls = extract_raw_urls(parsed.text_plain)
-            if not raw_urls:
-                lines.append("  - URL: (no explicit http/https URLs in plain text)")
-            seen_stripped: set[str] = set()
-            for raw_url in raw_urls[:5]:
-                stripped = strip_url_for_lookup(raw_url)
-                if stripped in seen_stripped:
-                    continue
-                seen_stripped.add(stripped)
-                res = check_url(raw_url)
-                lines.append(f"  - URL {defang_url(stripped)} ({res.provider}): {res.summary}")
-
-    lines.append("")
-    lines.append("[ATTACHMENTS — NOT WRITTEN TO DISK]")
-    if parsed.attachments:
-        for att in parsed.attachments:
-            lines.append(
-                f"  - [{att.attachment_id}] {strip_ansi(att.filename)} ({att.content_type}, {att.size_bytes} bytes)"
-            )
-    else:
-        lines.append("  (none)")
-
-    if html_links:
-        lines.append("")
-        lines.append("[HTML LINK AUDIT — OFFLINE]")
-        for link in html_links:
-            tag = "[SUSPICIOUS] " if link.suspicious else ""
-            extra = f"  <-- {link.reason}" if link.reason else ""
-            lines.append(f"  - {tag}{link.anchor_text} -> {link.href_defanged}{extra}")
-
-    lines.append("")
-    lines.append("[SANITIZED BODY — DEFANGED]")
-    if parsed.text_plain:
-        lines.append(defang_text(parsed.text_plain))
-    elif parsed.text_html:
-        lines.append("(no text/plain part; HTML was NOT rendered — see [HTML LINK AUDIT] above)")
-    else:
-        lines.append("(empty body)")
-
-    return "\n".join(lines)
-
-
-def _cmd_list(args: argparse.Namespace) -> int:
-    source = GmailSource()
-    envelopes = source.list_envelopes(query=args.query, max_results=args.max)
-    if not envelopes:
-        print("(no matching messages)")
-        return 0
-    print(f"{'ID':<18} {'F':<3} {'FROM':<32} {'SUBJECT'}")
-    print("-" * 92)
-    for env in envelopes:
-        flag = "@" if env.has_attachment else " "
-        if "UNREAD" in env.label_ids:
-            flag = "*" + flag
+    intel_lines: list[str] = []
+    if do_check_ip:
+        if h.origin_ip:
+            for res in check_ip(h.origin_ip):
+                intel_lines.append(f"  - IP {res.indicator} ({res.provider}): {res.summary}")
         else:
-            flag = " " + flag
-        sender = strip_ansi(env.sender)[:30]
-        subject = strip_ansi(env.subject)[:45]
-        print(f"{env.message_id:<18} {flag:<3} {sender:<32} {subject}")
+            intel_lines.append("  - IP: (no verified origin IP to query)")
+    if do_check_url:
+        raw_urls = extract_raw_urls(parsed.text_plain)
+        if not raw_urls:
+            intel_lines.append("  - URL: (no explicit http/https URLs in plain text)")
+        seen_stripped: set[str] = set()
+        for raw_url in raw_urls[:5]:
+            stripped = strip_url_for_lookup(raw_url)
+            if stripped in seen_stripped:
+                continue
+            seen_stripped.add(stripped)
+            res = check_url(raw_url)
+            intel_lines.append(f"  - URL {defang_url(stripped)} ({res.provider}): {res.summary}")
+
+    return h, flags, html_links, intel_lines
+
+
+def format_report(
+    parsed: ParsedMessage,
+    trusted_authserv_id: str,
+    *,
+    do_check_ip: bool = False,
+    do_check_url: bool = False,
+) -> str:
+    """Return plain-text triage report (kept stable for tests and `--plain`)."""
+    h, flags, html_links, intel_lines = _analyze_all(
+        parsed,
+        trusted_authserv_id,
+        do_check_ip=do_check_ip,
+        do_check_url=do_check_url,
+    )
+    return render_plain_report(parsed, h, flags, html_links, intel_lines)
+
+
+def _emit_report(parsed: ParsedMessage, args: argparse.Namespace) -> None:
+    if args.plain:
+        print(
+            format_report(
+                parsed,
+                trusted_authserv_id=args.trusted_authserv,
+                do_check_ip=args.check_ip,
+                do_check_url=args.check_url,
+            )
+        )
+        return
+    h, flags, html_links, intel_lines = _analyze_all(
+        parsed,
+        args.trusted_authserv,
+        do_check_ip=args.check_ip,
+        do_check_url=args.check_url,
+    )
+    print_rich_report(parsed, h, flags, html_links, intel_lines)
+
+
+def _cmd_list(query: str, max_results: int) -> int:
+    source = GmailSource()
+    envelopes = source.list_envelopes(query=query, max_results=max_results)
+    print_envelope_table(envelopes, query=query)
     return 0
 
 
@@ -190,6 +161,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--eml", metavar="PATH", help="Triage a local .eml file offline.")
+    parser.add_argument("--plain", action="store_true", help="Disable styled rich panels (plain text).")
     parser.add_argument(
         "--trusted-authserv",
         default=DEFAULT_TRUSTED_AUTHSERV_ID,
@@ -200,11 +172,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "target",
         nargs="?",
-        help="Command (`list`, `attach`) or Gmail message ID to triage.",
+        help="Command (`list`, `search`, `attach`) or Gmail message ID to triage.",
     )
-    parser.add_argument("extra", nargs="*", help="Extra positional args (e.g. msg ID for `attach`).")
+    parser.add_argument("extra", nargs="*", help="Extra positional args (query for `search`, ID for `attach`).")
     parser.add_argument("-q", "--query", default="in:inbox", help="Gmail search query for `list`.")
-    parser.add_argument("--max", type=int, default=10, help="Max results for `list` (default: 10).")
+    parser.add_argument("--max", type=int, default=10, help="Max results for `list`/`search` (default: 10).")
     parser.add_argument("--hash", type=int, default=None, help="Stream attachment index to SHA256 (in-memory).")
     parser.add_argument("--download", type=int, default=None, help="Save attachment index into ./quarantine/.")
     parser.add_argument("--check-hash", action="store_true", help="Opt-in VT hash-only lookup.")
@@ -221,19 +193,17 @@ def main(argv: list[str] | None = None) -> int:
             if not eml_path.is_file():
                 print(f"tetti: error: file not found: {eml_path}", file=sys.stderr)
                 return 2
-            parsed = load_eml(eml_path)
-            print(
-                format_report(
-                    parsed,
-                    trusted_authserv_id=args.trusted_authserv,
-                    do_check_ip=args.check_ip,
-                    do_check_url=args.check_url,
-                )
-            )
+            _emit_report(load_eml(eml_path), args)
             return 0
 
         if args.target == "list":
-            return _cmd_list(args)
+            return _cmd_list(query=args.query, max_results=args.max)
+
+        if args.target == "search":
+            if not args.extra:
+                print('tetti: error: usage: tetti search "<gmail query>" [--max N]', file=sys.stderr)
+                return 2
+            return _cmd_list(query=" ".join(args.extra), max_results=args.max)
 
         if args.target == "attach":
             if not args.extra:
@@ -244,15 +214,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.target:
             source = GmailSource()
-            parsed = source.fetch_message(args.target)
-            print(
-                format_report(
-                    parsed,
-                    trusted_authserv_id=args.trusted_authserv,
-                    do_check_ip=args.check_ip,
-                    do_check_url=args.check_url,
-                )
-            )
+            _emit_report(source.fetch_message(args.target), args)
             return 0
 
         parser.print_help()
