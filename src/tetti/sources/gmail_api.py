@@ -1,0 +1,246 @@
+"""Gmail API source adapter (Phase 1 — read-only OAuth2 first).
+
+Uses `format="metadata"` for listing and `format="full"` for triage so
+attachment bytes remain on Google's servers until explicitly requested
+via `fetch_attachment()`.
+"""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass
+from email import policy
+from email.message import EmailMessage
+from pathlib import Path
+from typing import Any
+
+from tetti.sources.eml_file import AttachmentMeta, ParsedMessage
+
+GMAIL_READONLY_SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
+DEFAULT_CONFIG_DIR = Path.home() / ".config" / "tetti"
+DEFAULT_CREDENTIALS_PATH = DEFAULT_CONFIG_DIR / "credentials.json"
+DEFAULT_TOKEN_PATH = DEFAULT_CONFIG_DIR / "token.json"
+
+
+@dataclass(frozen=True)
+class EnvelopeSummary:
+    message_id: str
+    sender: str
+    subject: str
+    date: str
+    label_ids: list[str]
+    has_attachment: bool = False
+
+
+class GmailDependencyError(RuntimeError):
+    """Raised when optional Gmail API dependencies are not installed."""
+
+
+def _b64url_decode(data: str) -> bytes:
+    padded = data + "=" * (-len(data) % 4)
+    return base64.urlsafe_b64decode(padded.encode("ascii"))
+
+
+def _build_email_message(headers: list[dict[str, str]]) -> EmailMessage:
+    msg = EmailMessage(policy=policy.default)
+    for item in headers:
+        name = item.get("name", "")
+        value = item.get("value", "")
+        if not name:
+            continue
+        try:
+            msg[name] = value
+        except Exception:
+            # Skip malformed header values rather than failing the whole triage
+            continue
+    return msg
+
+
+def _has_attachment_part(payload: dict[str, Any]) -> bool:
+    for part in payload.get("parts") or []:
+        body = part.get("body") or {}
+        if body.get("attachmentId") or part.get("filename"):
+            return True
+        if _has_attachment_part(part):
+            return True
+    return False
+
+
+def parse_gmail_payload(message_json: dict[str, Any]) -> ParsedMessage:
+    """Convert a Gmail API `messages.get(format='full')` response to ParsedMessage.
+
+    Attachment bytes are never present in `format='full'`; only metadata and
+    `attachmentId` are extracted.
+    """
+    msg_id = str(message_json.get("id", "unknown"))
+    payload = message_json.get("payload") or {}
+    headers = payload.get("headers") or []
+    msg = _build_email_message(headers)
+
+    text_parts: list[str] = []
+    html_parts: list[str] = []
+    attachments: list[AttachmentMeta] = []
+
+    def _walk(part: dict[str, Any]) -> None:
+        mime = (part.get("mimeType") or "").lower()
+        filename = part.get("filename") or ""
+        body = part.get("body") or {}
+        att_id = body.get("attachmentId")
+        size = int(body.get("size") or 0)
+
+        if att_id or filename:
+            attachments.append(
+                AttachmentMeta(
+                    filename=filename or f"unnamed_{len(attachments)}",
+                    content_type=mime or "application/octet-stream",
+                    size_bytes=size,
+                    attachment_id=att_id or str(len(attachments)),
+                )
+            )
+            return
+
+        data = body.get("data")
+        if data and mime in {"text/plain", "text/html"}:
+            decoded = _b64url_decode(data).decode("utf-8", errors="replace")
+            if mime == "text/plain":
+                text_parts.append(decoded)
+            else:
+                html_parts.append(decoded)
+
+        for child in part.get("parts") or []:
+            _walk(child)
+
+    _walk(payload)
+
+    return ParsedMessage(
+        message_id=msg_id,
+        msg=msg,
+        text_plain="\n".join(text_parts).strip(),
+        text_html="\n".join(html_parts).strip(),
+        attachments=attachments,
+    )
+
+
+def _header_map(payload: dict[str, Any]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in payload.get("headers") or []:
+        name = (item.get("name") or "").lower()
+        if name and name not in out:
+            out[name] = item.get("value") or ""
+    return out
+
+
+class GmailSource:
+    """Thin Gmail API wrapper scoped to read-only access in Phase 1."""
+
+    def __init__(
+        self,
+        credentials_path: Path = DEFAULT_CREDENTIALS_PATH,
+        token_path: Path = DEFAULT_TOKEN_PATH,
+        scopes: list[str] | None = None,
+    ) -> None:
+        self.credentials_path = Path(credentials_path)
+        self.token_path = Path(token_path)
+        self.scopes = scopes or list(GMAIL_READONLY_SCOPES)
+        self._service: Any = None
+
+    def _get_service(self) -> Any:
+        if self._service is not None:
+            return self._service
+
+        try:
+            from google.auth.transport.requests import Request
+            from google.oauth2.credentials import Credentials
+            from google_auth_oauthlib.flow import InstalledAppFlow
+            from googleapiclient.discovery import build
+        except ImportError as exc:
+            raise GmailDependencyError(
+                'Gmail API dependencies not installed. Run: pip install -e ".[gmail]"'
+            ) from exc
+
+        creds = None
+        if self.token_path.is_file():
+            creds = Credentials.from_authorized_user_file(str(self.token_path), self.scopes)
+
+        if not creds or not creds.valid:
+            if creds and creds.expired and creds.refresh_token:
+                creds.refresh(Request())
+            else:
+                if not self.credentials_path.is_file():
+                    raise FileNotFoundError(
+                        f"Missing OAuth client credentials: {self.credentials_path}\n"
+                        "Place your Google Cloud Desktop App JSON there first."
+                    )
+                flow = InstalledAppFlow.from_client_secrets_file(
+                    str(self.credentials_path), self.scopes
+                )
+                creds = flow.run_local_server(port=0)
+
+            self.token_path.parent.mkdir(parents=True, exist_ok=True)
+            self.token_path.write_text(creds.to_json(), encoding="utf-8")
+
+        self._service = build("gmail", "v1", credentials=creds, cache_discovery=False)
+        return self._service
+
+    def list_envelopes(self, query: str = "in:inbox", max_results: int = 10) -> list[EnvelopeSummary]:
+        """List recent message envelopes using metadata only (no bodies or attachments)."""
+        service = self._get_service()
+        resp = (
+            service.users()
+            .messages()
+            .list(userId="me", q=query, maxResults=max_results)
+            .execute()
+        )
+        items = resp.get("messages") or []
+        summaries: list[EnvelopeSummary] = []
+
+        for item in items:
+            msg_id = item["id"]
+            detail = (
+                service.users()
+                .messages()
+                .get(
+                    userId="me",
+                    id=msg_id,
+                    format="metadata",
+                    metadataHeaders=["From", "Subject", "Date"],
+                )
+                .execute()
+            )
+            payload = detail.get("payload") or {}
+            hmap = _header_map(payload)
+            summaries.append(
+                EnvelopeSummary(
+                    message_id=msg_id,
+                    sender=hmap.get("from", ""),
+                    subject=hmap.get("subject", "(no subject)"),
+                    date=hmap.get("date", ""),
+                    label_ids=list(detail.get("labelIds") or []),
+                    has_attachment=_has_attachment_part(payload),
+                )
+            )
+        return summaries
+
+    def fetch_message(self, msg_id: str) -> ParsedMessage:
+        """Fetch headers and text body only (`format='full'`, no attachment bytes)."""
+        service = self._get_service()
+        data = (
+            service.users()
+            .messages()
+            .get(userId="me", id=msg_id, format="full")
+            .execute()
+        )
+        return parse_gmail_payload(data)
+
+    def fetch_attachment(self, msg_id: str, attachment_id: str) -> bytes:
+        """Explicitly fetch a single attachment's raw bytes into memory."""
+        service = self._get_service()
+        data = (
+            service.users()
+            .messages()
+            .attachments()
+            .get(userId="me", messageId=msg_id, id=attachment_id)
+            .execute()
+        )
+        raw = data.get("data") or ""
+        return _b64url_decode(raw)

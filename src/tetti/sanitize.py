@@ -193,3 +193,13 @@ def extract_urls_and_homographs(text: str) -> list[str]:
         host = m.group(2).split("/", 1)[0].split("?", 1)[0].split(":", 1)[0]
         warnings.extend(detect_homographs(host))
     return sorted(set(warnings))
+
+
+def extract_raw_urls(text: str) -> list[str]:
+    """Extract unique explicit http/https URLs from text."""
+    seen: list[str] = []
+    for m in _URL_RE.finditer(text or ""):
+        url = m.group(0).rstrip(".,;:")
+        if url not in seen:
+            seen.append(url)
+    return seen
