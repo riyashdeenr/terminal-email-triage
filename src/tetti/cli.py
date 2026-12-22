@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import re
 import sys
 from pathlib import Path
+from typing import Any
 
 from tetti import __version__
+from tetti.attach_check import inspect_attachment
 from tetti.headers import DEFAULT_TRUSTED_AUTHSERV_ID, analyze_headers
 from tetti.intel import check_hash, check_ip, check_url, strip_url_for_lookup
 from tetti.sanitize import (
@@ -19,7 +22,11 @@ from tetti.sanitize import (
     strip_ansi,
 )
 from tetti.sources.eml_file import ParsedMessage, load_eml
-from tetti.sources.gmail_api import GmailSource
+from tetti.sources.gmail_api import (
+    DEFAULT_MODIFY_TOKEN_PATH,
+    GMAIL_MODIFY_SCOPES,
+    GmailSource,
+)
 from tetti.ui import print_envelope_table, print_rich_report, render_plain_report
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -72,6 +79,84 @@ def _analyze_all(
     return h, flags, html_links, intel_lines, shield
 
 
+def build_json_payload(parsed: ParsedMessage, h, flags, html_links, shield) -> dict[str, Any]:
+    """Structured machine-readable triage output (for piping to jq / Kali tools)."""
+    raw_urls = extract_raw_urls(parsed.text_plain)
+    sender_domain = h.from_addr.rsplit("@", 1)[-1] if "@" in h.from_addr else ""
+    return {
+        "message_id": parsed.message_id,
+        "subject": strip_ansi(h.subject),
+        "date": strip_ansi(h.date),
+        "from": strip_ansi(h.from_raw),
+        "sender_domain": sender_domain,
+        "reply_to": strip_ansi(h.reply_to_raw),
+        "return_path": strip_ansi(h.return_path_raw),
+        "forwarded_via": h.forwarded_via,
+        "auth": {
+            "trusted_authserv_id": h.trusted_authserv_id,
+            "spf": h.spf,
+            "dkim": h.dkim,
+            "dmarc": h.dmarc,
+        },
+        "origin_ip": h.origin_ip,
+        "hops": [
+            {
+                "from": hop.from_host,
+                "ip": hop.ip,
+                "by": hop.by_host,
+                "delay_seconds": hop.delay_seconds,
+                "trusted_boundary": hop.trusted_boundary,
+            }
+            for hop in h.hops
+        ],
+        "flags": flags,
+        "privacy_shield": {
+            "remote_images": shield.remote_images,
+            "likely_pixels": shield.likely_pixels,
+            "external_css": shield.external_css,
+            "total_links": shield.total_links,
+            "tracked_links": shield.tracked_links,
+            "tracking_params_hidden": shield.tracking_params_hidden,
+            "redirectors": shield.redirectors,
+            "tracker_vendors": list(shield.tracker_vendors),
+        },
+        "iocs": {
+            "sender_domain": sender_domain,
+            "origin_ip": h.origin_ip,
+            "urls_defanged": [defang_url(strip_url_for_lookup(u)) for u in raw_urls],
+            "attachments": [
+                {"filename": a.filename, "content_type": a.content_type, "size_bytes": a.size_bytes}
+                for a in parsed.attachments
+            ],
+        },
+    }
+
+
+def format_iocs(parsed: ParsedMessage, h) -> str:
+    """Compact defanged IOC export for case notes / VirusTotal / AbuseIPDB."""
+    sender_domain = h.from_addr.rsplit("@", 1)[-1] if "@" in h.from_addr else ""
+    urls = [defang_url(strip_url_for_lookup(u)) for u in extract_raw_urls(parsed.text_plain)]
+    lines = [
+        f"# TETTI IOCs | {strip_ansi(parsed.message_id)}",
+        f"sender_domain: {sender_domain.replace('.', '[.]') if sender_domain else '(none)'}",
+        f"origin_ip:     {h.origin_ip or '(none)'}",
+        f"forwarded_via: {h.forwarded_via or '(none)'}",
+    ]
+    lines.append("urls_defanged:")
+    if urls:
+        for u in urls:
+            lines.append(f"  - {u}")
+    else:
+        lines.append("  (none)")
+    lines.append("attachments:")
+    if parsed.attachments:
+        for a in parsed.attachments:
+            lines.append(f"  - {strip_ansi(a.filename)} ({a.size_bytes} bytes)")
+    else:
+        lines.append("  (none)")
+    return "\n".join(lines)
+
+
 def format_report(
     parsed: ParsedMessage,
     trusted_authserv_id: str,
@@ -88,21 +173,18 @@ def format_report(
         do_check_url=do_check_url,
         full_urls=full_urls,
     )
-    return render_plain_report(parsed, h, flags, html_links, intel_lines, shield=shield)
+    return render_plain_report(
+        parsed,
+        h,
+        flags,
+        html_links,
+        intel_lines,
+        shield=shield,
+        full_urls=full_urls,
+    )
 
 
 def _emit_report(parsed: ParsedMessage, args: argparse.Namespace) -> None:
-    if args.plain:
-        print(
-            format_report(
-                parsed,
-                trusted_authserv_id=args.trusted_authserv,
-                do_check_ip=args.check_ip,
-                do_check_url=args.check_url,
-                full_urls=args.full_urls,
-            )
-        )
-        return
     h, flags, html_links, intel_lines, shield = _analyze_all(
         parsed,
         args.trusted_authserv,
@@ -110,7 +192,34 @@ def _emit_report(parsed: ParsedMessage, args: argparse.Namespace) -> None:
         do_check_url=args.check_url,
         full_urls=args.full_urls,
     )
-    print_rich_report(parsed, h, flags, html_links, intel_lines, shield=shield)
+    if args.json:
+        print(json.dumps(build_json_payload(parsed, h, flags, html_links, shield), indent=2))
+        return
+    if args.iocs:
+        print(format_iocs(parsed, h))
+        return
+    if args.plain:
+        print(
+            render_plain_report(
+                parsed,
+                h,
+                flags,
+                html_links,
+                intel_lines,
+                shield=shield,
+                full_urls=args.full_urls,
+            )
+        )
+        return
+    print_rich_report(
+        parsed,
+        h,
+        flags,
+        html_links,
+        intel_lines,
+        shield=shield,
+        full_urls=args.full_urls,
+    )
 
 
 def _cmd_list(query: str, max_results: int) -> int:
@@ -141,8 +250,16 @@ def _cmd_attach(args: argparse.Namespace) -> int:
     att = parsed.attachments[target_idx]
     data = source.fetch_attachment(args.msg_id, att.attachment_id)
     digest = hashlib.sha256(data).hexdigest()
+    static_flags = inspect_attachment(att.filename, data)
+
     print(f"File:   {strip_ansi(att.filename)} ({len(data)} bytes)")
     print(f"SHA256: {digest}")
+    if static_flags:
+        print("Static flags:")
+        for sf in static_flags:
+            print(f"  [!] {sf}")
+    else:
+        print("Static flags: (none)")
 
     if args.check_hash:
         res = check_hash(digest)
@@ -159,6 +276,44 @@ def _cmd_attach(args: argparse.Namespace) -> int:
     return 0
 
 
+def _modify_source() -> GmailSource:
+    # Separate token file so daily triage stays strictly gmail.readonly
+    return GmailSource(token_path=DEFAULT_MODIFY_TOKEN_PATH, scopes=GMAIL_MODIFY_SCOPES)
+
+
+def _cmd_mark_read(msg_ids: list[str]) -> int:
+    source = _modify_source()
+    count = source.mark_read(msg_ids)
+    print(f"Marked {count} message(s) as read (Gmail state only; sender NOT notified).")
+    return 0
+
+
+def _cmd_clean(args: argparse.Namespace) -> int:
+    query = args.query
+    if args.sender:
+        query = f"from:{args.sender}"
+    elif not query or query == "in:inbox":
+        print('tetti: error: specify --from "<sender>" or -q "<gmail query>" for clean.', file=sys.stderr)
+        return 2
+
+    readonly = GmailSource()
+    ids = readonly.list_all_message_ids(query=query, max_total=args.max_clean)
+    if not ids:
+        print(f"No messages matched query: {query}")
+        return 0
+
+    if not args.apply:
+        print(f"[DRY RUN] Would move {len(ids)} message(s) to Trash for query: {query}")
+        print(f"Sample IDs: {', '.join(ids[:10])}{' ...' if len(ids) > 10 else ''}")
+        print("Re-run with --apply to move them to Trash (never permanently deletes).")
+        return 0
+
+    modifier = _modify_source()
+    moved = modifier.move_to_trash(ids)
+    print(f"Moved {moved} message(s) to Trash for query: {query}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tetti",
@@ -167,7 +322,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--eml", metavar="PATH", help="Triage a local .eml file offline.")
     parser.add_argument("--plain", action="store_true", help="Disable styled rich panels (plain text).")
-    parser.add_argument("--full-urls", action="store_true", help="Show full tracking query strings in link audit.")
+    parser.add_argument("--full-urls", action="store_true", help="Show full tracking query strings.")
+    parser.add_argument("--iocs", action="store_true", help="Print compact defanged IOCs only.")
+    parser.add_argument("--json", action="store_true", help="Print structured JSON output.")
     parser.add_argument(
         "--trusted-authserv",
         default=DEFAULT_TRUSTED_AUTHSERV_ID,
@@ -178,12 +335,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "target",
         nargs="?",
-        help="Command (`list`, `search`, `attach`) or Gmail message ID to triage.",
+        help="Command (`list`, `search`, `attach`, `mark-read`, `clean`) or Gmail message ID.",
     )
-    parser.add_argument("extra", nargs="*", help="Extra positional args (query for `search`, ID for `attach`).")
-    parser.add_argument("-q", "--query", default="in:inbox", help="Gmail search query for `list`.")
+    parser.add_argument("extra", nargs="*", help="Extra positional args.")
+    parser.add_argument("-q", "--query", default="in:inbox", help="Gmail search query for `list`/`clean`.")
+    parser.add_argument("--from", dest="sender", default=None, help="Sender filter for `clean`.")
     parser.add_argument("--max", type=int, default=10, help="Max results for `list`/`search` (default: 10).")
-    parser.add_argument("--hash", type=int, default=None, help="Stream attachment index to SHA256 (in-memory).")
+    parser.add_argument("--max-clean", type=int, default=500, help="Safety cap for `clean` (default: 500).")
+    parser.add_argument("--apply", action="store_true", help="Actually move matched messages to Trash in `clean`.")
+    parser.add_argument("--hash", type=int, default=None, help="Stream attachment index to SHA256 + static checks.")
     parser.add_argument("--download", type=int, default=None, help="Save attachment index into ./quarantine/.")
     parser.add_argument("--check-hash", action="store_true", help="Opt-in VT hash-only lookup.")
     return parser
@@ -217,6 +377,15 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             args.msg_id = args.extra[0]
             return _cmd_attach(args)
+
+        if args.target == "mark-read":
+            if not args.extra:
+                print("tetti: error: usage: tetti mark-read <msg_id> [msg_id ...]", file=sys.stderr)
+                return 2
+            return _cmd_mark_read(args.extra)
+
+        if args.target == "clean":
+            return _cmd_clean(args)
 
         if args.target:
             source = GmailSource()

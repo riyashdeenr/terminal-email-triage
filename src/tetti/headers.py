@@ -5,8 +5,9 @@ from __future__ import annotations
 import ipaddress
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from email.message import EmailMessage
-from email.utils import parseaddr
+from email.utils import parseaddr, parsedate_to_datetime
 
 DEFAULT_TRUSTED_AUTHSERV_ID = "mx.google.com"
 
@@ -14,6 +15,16 @@ _IPV4_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
 _IPV6_RE = re.compile(r"\b([0-9a-fA-F:]{2,39})\b")
 _AUTH_RESULT_RE = re.compile(r"\b(spf|dkim|dmarc)\s*=\s*([a-zA-Z0-9_-]+)", re.IGNORECASE)
 _INTERNAL_GOOGLE_HOST_RE = re.compile(r"(?:^|\.)(?:google\.com|gmail\.com|googlemail\.com)$", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class ReceivedHop:
+    from_host: str
+    by_host: str
+    ip: str | None
+    timestamp: datetime | None
+    delay_seconds: int | None = None
+    trusted_boundary: bool = False
 
 
 @dataclass
@@ -35,6 +46,7 @@ class HeaderReport:
     origin_ip: str | None = None
     origin_received_hop: str | None = None
     forwarded_via: str | None = None
+    hops: list[ReceivedHop] = field(default_factory=list)
     flags: list[str] = field(default_factory=list)
 
 
@@ -156,20 +168,63 @@ def analyze_headers(
     if report.dmarc == "FAIL":
         report.flags.append("DMARC_FAIL")
 
-    # 3. Top-down Received walk: stop at first external IP inside our trusted MX boundary
-    #    (never blindly trust the bottom-most Received line, which attackers can forge).
+    # 3. Parse Received headers into a chronological hop timeline (oldest -> newest)
+    #    and walk top-down to find the origin IP at our trusted MX boundary.
     received_headers = msg.get_all("Received", [])
+    raw_hops: list[ReceivedHop] = []
     for raw_rec in received_headers:
         rec = " ".join(str(raw_rec).split())
-        if _is_trusted_by_host(rec, trusted_authserv_id):
-            ip = _extract_public_ip(rec)
-            if ip:
-                report.origin_ip = ip
-                report.origin_received_hop = rec
-                break
+        from_m = re.search(r"\bfrom\s+([^\s;()]+)", rec, re.IGNORECASE)
+        by_m = re.search(r"\bby\s+([^\s;()]+)", rec, re.IGNORECASE)
+        from_host = from_m.group(1).rstrip(".") if from_m else "(unknown)"
+        by_host = by_m.group(1).rstrip(".") if by_m else "(unknown)"
+        ip = _extract_public_ip(rec)
+        trusted = _is_trusted_by_host(rec, trusted_authserv_id)
+        ts: datetime | None = None
+        if ";" in rec:
+            date_part = rec.rsplit(";", 1)[-1].strip()
+            try:
+                ts = parsedate_to_datetime(date_part)
+            except Exception:
+                ts = None
+        raw_hops.append(
+            ReceivedHop(
+                from_host=from_host,
+                by_host=by_host,
+                ip=ip,
+                timestamp=ts,
+                trusted_boundary=trusted,
+            )
+        )
+        if not report.origin_ip and trusted and ip:
+            report.origin_ip = ip
+            report.origin_received_hop = rec
+
+    # Reverse to chronological order (sender -> ... -> trusted MX) and compute delays
+    chrono_hops: list[ReceivedHop] = []
+    prev_ts: datetime | None = None
+    for hop in reversed(raw_hops):
+        delay: int | None = None
+        if prev_ts is not None and hop.timestamp is not None:
+            try:
+                delay = int((hop.timestamp - prev_ts).total_seconds())
+            except Exception:
+                delay = None
+        chrono_hops.append(
+            ReceivedHop(
+                from_host=hop.from_host,
+                by_host=hop.by_host,
+                ip=hop.ip,
+                timestamp=hop.timestamp,
+                delay_seconds=delay,
+                trusted_boundary=hop.trusted_boundary,
+            )
+        )
+        if hop.timestamp is not None:
+            prev_ts = hop.timestamp
+    report.hops = chrono_hops
 
     if not report.origin_ip and received_headers:
-        # Fallback only for labeling visibility (flagged clearly as unverified)
         top_rec = " ".join(str(received_headers[0]).split())
         ip = _extract_public_ip(top_rec)
         if ip:

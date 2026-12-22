@@ -17,9 +17,11 @@ from typing import Any
 from tetti.sources.eml_file import AttachmentMeta, ParsedMessage
 
 GMAIL_READONLY_SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
+GMAIL_MODIFY_SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
 DEFAULT_CONFIG_DIR = Path.home() / ".config" / "tetti"
 DEFAULT_CREDENTIALS_PATH = DEFAULT_CONFIG_DIR / "credentials.json"
 DEFAULT_TOKEN_PATH = DEFAULT_CONFIG_DIR / "token.json"
+DEFAULT_MODIFY_TOKEN_PATH = DEFAULT_CONFIG_DIR / "token_modify.json"
 
 
 @dataclass(frozen=True)
@@ -244,3 +246,41 @@ class GmailSource:
         )
         raw = data.get("data") or ""
         return _b64url_decode(raw)
+
+    def list_all_message_ids(self, query: str, max_total: int = 500) -> list[str]:
+        """Paginate across all matching message IDs using nextPageToken."""
+        service = self._get_service()
+        ids: list[str] = []
+        page_token: str | None = None
+        while len(ids) < max_total:
+            page_size = min(100, max_total - len(ids))
+            kwargs: dict[str, Any] = {"userId": "me", "q": query, "maxResults": page_size}
+            if page_token:
+                kwargs["pageToken"] = page_token
+            resp = service.users().messages().list(**kwargs).execute()
+            for item in resp.get("messages") or []:
+                ids.append(item["id"])
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                break
+        return ids
+
+    def mark_read(self, msg_ids: list[str]) -> int:
+        """Remove UNREAD label (local Gmail state only; sender is NOT notified)."""
+        if not msg_ids:
+            return 0
+        service = self._get_service()
+        service.users().messages().batchModify(
+            userId="me",
+            body={"ids": msg_ids, "removeLabelIds": ["UNREAD"]},
+        ).execute()
+        return len(msg_ids)
+
+    def move_to_trash(self, msg_ids: list[str]) -> int:
+        """Move matching messages to Trash (never permanent delete)."""
+        service = self._get_service()
+        count = 0
+        for msg_id in msg_ids:
+            service.users().messages().trash(userId="me", id=msg_id).execute()
+            count += 1
+        return count

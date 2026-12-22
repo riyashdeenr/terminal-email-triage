@@ -71,6 +71,28 @@ class PrivacyShield:
     tracked_links: int = 0
     tracking_params_hidden: int = 0
     redirectors: int = 0
+    tracker_vendors: tuple[str, ...] = ()
+
+
+_TRACKER_VENDOR_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("LinkedIn", re.compile(r"(?i)(?:^|\.)linkedin\.com$")),
+    ("SendGrid", re.compile(r"(?i)(?:^|\.)(?:sendgrid\.net|ct\.sendgrid\.net)$")),
+    ("Mailchimp", re.compile(r"(?i)(?:^|\.)(?:list-manage\.com|mailchi\.mp|mcsv\.net)$")),
+    ("HubSpot", re.compile(r"(?i)(?:^|\.)(?:hs-analytics\.net|hubspotlinks\.com|hs-email\.net)$")),
+    ("Mailgun", re.compile(r"(?i)(?:^|\.)mailgun\.(?:org|net)$")),
+    ("Braze", re.compile(r"(?i)(?:^|\.)braze\.com$")),
+    ("Klaviyo", re.compile(r"(?i)(?:^|\.)(?:klaviyo\.com|klclick\.com)$")),
+    ("Amazon SES", re.compile(r"(?i)(?:^|\.)awstrack\.me$")),
+    ("Salesforce", re.compile(r"(?i)(?:^|\.)(?:exacttarget\.com|force\.com)$")),
+    ("Postmark", re.compile(r"(?i)(?:^|\.)pstmrk\.it$")),
+]
+
+
+def _detect_tracker_vendor(host: str) -> str | None:
+    for label, pattern in _TRACKER_VENDOR_PATTERNS:
+        if pattern.search(host):
+            return label
+    return None
 
 
 def _is_tracking_param(name: str) -> bool:
@@ -139,10 +161,16 @@ def defang_url(url: str) -> str:
     return _URL_RE.sub(_repl, url)
 
 
-def defang_text(text: str) -> str:
-    """Strip ANSI escapes and defang explicit URLs and common bare domains."""
+def defang_text(text: str, *, full_urls: bool = False) -> str:
+    """Strip ANSI escapes and defang explicit URLs (optionally collapsing tracking params)."""
     safe = strip_ansi(text)
-    safe = defang_url(safe)
+
+    def _url_repl(m: re.Match[str]) -> str:
+        raw_url = m.group(0)
+        display, _ = format_url_for_display(raw_url, full_urls=full_urls)
+        return display
+
+    safe = _URL_RE.sub(_url_repl, safe)
 
     def _bare_repl(m: re.Match[str]) -> str:
         token = m.group(1)
@@ -263,6 +291,7 @@ def audit_html_links(
     tracked_links = 0
     total_hidden_params = 0
     redirectors = 0
+    vendors: set[str] = set()
 
     for anchor, href in parser.links:
         clean_anchor = strip_ansi(anchor)
@@ -275,8 +304,14 @@ def audit_html_links(
         if hidden_count > 0:
             tracked_links += 1
             total_hidden_params += hidden_count
+            vendor = _detect_tracker_vendor(href_host)
+            if vendor:
+                vendors.add(vendor)
         if is_redirector:
             redirectors += 1
+            vendor = _detect_tracker_vendor(href_host)
+            if vendor:
+                vendors.add(vendor)
 
         hw = detect_homographs(href_host)
         homograph_warnings.extend(hw)
@@ -323,6 +358,7 @@ def audit_html_links(
         tracked_links=tracked_links,
         tracking_params_hidden=total_hidden_params,
         redirectors=redirectors,
+        tracker_vendors=tuple(sorted(vendors)),
     )
     return findings, sorted(set(homograph_warnings)), shield
 

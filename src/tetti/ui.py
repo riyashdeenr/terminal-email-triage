@@ -138,6 +138,25 @@ def print_envelope_table(envelopes: list[EnvelopeSummary], query: str) -> None:
     )
 
 
+def _format_delay(seconds: int | None) -> str:
+    if seconds is None:
+        return ""
+    if seconds < 0:
+        return f"({seconds}s)"
+    if seconds < 60:
+        return f"(+{seconds}s)"
+    if seconds < 3600:
+        return f"(+{seconds // 60}m{seconds % 60:02d}s)"
+    return f"(+{seconds // 3600}h{(seconds % 3600) // 60:02d}m)"
+
+
+def _format_hop_line(hop) -> str:
+    src = f"{hop.from_host} [{hop.ip}]" if hop.ip else hop.from_host
+    delay = _format_delay(hop.delay_seconds)
+    arrow = f" --{delay}--> " if delay else " --> "
+    return f"{src}{arrow}{hop.by_host}"
+
+
 def _shield_summary_text(shield: PrivacyShield) -> str:
     parts: list[str] = []
     if shield.remote_images:
@@ -154,6 +173,8 @@ def _shield_summary_text(shield: PrivacyShield) -> str:
         )
     if shield.redirectors:
         parts.append(f"{shield.redirectors} redirector{'s' if shield.redirectors != 1 else ''} flagged")
+    if shield.tracker_vendors:
+        parts.append(f"vendors: {', '.join(shield.tracker_vendors)}")
     if not parts:
         return "0 remote imgs / trackers detected  |  0 bytes leaked"
     return "  |  ".join(parts)
@@ -166,6 +187,8 @@ def render_plain_report(
     html_links: list[LinkFinding],
     intel_lines: list[str],
     shield: PrivacyShield | None = None,
+    *,
+    full_urls: bool = False,
 ) -> str:
     """Plain-text report formatter (used by tests and non-rich fallback)."""
     lines: list[str] = [
@@ -185,6 +208,12 @@ def render_plain_report(
         f"  SPF / DKIM / DMARC: {h.spf} / {h.dkim} / {h.dmarc}",
         "  Note: PASS proves domain control only, not benign intent.",
         f"  Origin IP:   {h.origin_ip or '(not determined)'}",
+    ])
+    if h.hops:
+        lines.append("  Hop Timeline (oldest -> trusted MX):")
+        for hop in h.hops:
+            lines.append(f"    {_format_hop_line(hop)}")
+    lines.extend([
         "",
         "[FLAGS]",
     ])
@@ -225,7 +254,7 @@ def render_plain_report(
     lines.append("")
     lines.append("[SANITIZED BODY — DEFANGED]")
     if parsed.text_plain:
-        lines.append(clean_body_whitespace(defang_text(parsed.text_plain)))
+        lines.append(clean_body_whitespace(defang_text(parsed.text_plain, full_urls=full_urls)))
     elif parsed.text_html:
         lines.append("(no text/plain part; HTML was NOT rendered — see [HTML LINK AUDIT] above)")
     else:
@@ -240,10 +269,22 @@ def print_rich_report(
     html_links: list[LinkFinding],
     intel_lines: list[str],
     shield: PrivacyShield | None = None,
+    *,
+    full_urls: bool = False,
 ) -> None:
     """Render a retro-hacker triage report using `rich` panels."""
     if not _HAS_RICH:
-        print(render_plain_report(parsed, h, flags, html_links, intel_lines, shield=shield))
+        print(
+            render_plain_report(
+                parsed,
+                h,
+                flags,
+                html_links,
+                intel_lines,
+                shield=shield,
+                full_urls=full_urls,
+            )
+        )
         return
 
     console = Console()
@@ -263,7 +304,18 @@ def print_rich_report(
     grid.add_column()
     grid.add_row("SUBJECT", Text(strip_ansi(h.subject), style="bold white"))
     grid.add_row("DATE", strip_ansi(h.date))
-    grid.add_row("FROM", Text(strip_ansi(h.from_raw), style=C_CYAN))
+    # De-emphasize display name, highlight actual sender email/domain (anti-spoof cue)
+    from_text = Text()
+    clean_from = strip_ansi(h.from_raw)
+    if "<" in clean_from and clean_from.endswith(">"):
+        display_part, addr_part = clean_from.rsplit("<", 1)
+        from_text.append(display_part, style=C_DIM)
+        from_text.append("<", style=C_DIM)
+        from_text.append(addr_part[:-1], style=f"bold {C_CYAN}")
+        from_text.append(">", style=C_DIM)
+    else:
+        from_text.append(clean_from, style=f"bold {C_CYAN}")
+    grid.add_row("FROM", from_text)
     grid.add_row("REPLY-TO", strip_ansi(h.reply_to_raw) or Text("(none)", style=C_DIM))
     grid.add_row("RETURN-PATH", strip_ansi(h.return_path_raw) or Text("(none)", style=C_DIM))
     if h.forwarded_via:
@@ -282,6 +334,21 @@ def print_rich_report(
         "ORIGIN IP",
         Text(h.origin_ip, style=f"bold {C_CYAN}") if h.origin_ip else Text("(not determined)", style=C_DIM),
     )
+    if h.hops:
+        hop_text = Text()
+        for i, hop in enumerate(h.hops):
+            if i:
+                hop_text.append("\n")
+            hop_text.append(strip_ansi(hop.from_host), style="white")
+            if hop.ip:
+                hop_text.append(f" [{hop.ip}]", style=C_CYAN)
+            delay = _format_delay(hop.delay_seconds)
+            hop_text.append(f" --{delay}--> " if delay else " --> ", style=C_DIM)
+            hop_text.append(
+                strip_ansi(hop.by_host),
+                style=C_GREEN if hop.trusted_boundary else "white",
+            )
+        grid.add_row("HOPS", hop_text)
     console.print(
         Panel(
             grid,
@@ -394,7 +461,7 @@ def print_rich_report(
 
     # Sanitized Body panel
     if parsed.text_plain:
-        body = clean_body_whitespace(defang_text(parsed.text_plain))
+        body = clean_body_whitespace(defang_text(parsed.text_plain, full_urls=full_urls))
     elif parsed.text_html:
         body = "(no text/plain part; HTML was NOT rendered — see [HTML LINK AUDIT] above)"
     else:
@@ -410,5 +477,5 @@ def print_rich_report(
         )
     )
     console.print(
-        Text("  PASS proves domain control only, not benign intent.  |  --full-urls  --check-ip  --check-url", style=C_DIM)
+        Text("  PASS proves domain control only, not benign intent.  |  --full-urls  --iocs  --json  --check-ip  --check-url", style=C_DIM)
     )
