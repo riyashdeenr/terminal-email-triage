@@ -27,7 +27,12 @@ from tetti.sources.gmail_api import (
     GMAIL_MODIFY_SCOPES,
     GmailSource,
 )
-from tetti.ui import print_envelope_table, print_rich_report, render_plain_report
+from tetti.ui import (
+    print_envelope_table,
+    print_labels_table,
+    print_rich_report,
+    render_plain_report,
+)
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -281,6 +286,29 @@ def _modify_source() -> GmailSource:
     return GmailSource(token_path=DEFAULT_MODIFY_TOKEN_PATH, scopes=GMAIL_MODIFY_SCOPES)
 
 
+def _cmd_labels() -> int:
+    source = GmailSource()
+    print_labels_table(source.list_labels())
+    return 0
+
+
+def _cmd_move(args: argparse.Namespace) -> int:
+    if len(args.extra) < 2:
+        print("tetti: error: usage: tetti move <msg_id> [msg_id ...] <LABEL> [--keep-inbox]", file=sys.stderr)
+        return 2
+    msg_ids = args.extra[:-1]
+    label_name = args.extra[-1]
+    source = _modify_source()
+    count, resolved = source.move_to_label(
+        msg_ids,
+        label_name,
+        remove_inbox=not args.keep_inbox,
+    )
+    action = f"Tagged {count} message(s) with" if args.keep_inbox else f"Moved {count} message(s) to"
+    print(f"{action} '{resolved}'.")
+    return 0
+
+
 def _cmd_mark_read(msg_ids: list[str]) -> int:
     source = _modify_source()
     count = source.mark_read(msg_ids)
@@ -335,7 +363,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "target",
         nargs="?",
-        help="Command (`list`, `search`, `attach`, `mark-read`, `clean`) or Gmail message ID.",
+        help="Command (`list`, `search`, `labels`, `move`, `attach`, `mark-read`, `clean`) or Gmail message ID.",
     )
     parser.add_argument("extra", nargs="*", help="Extra positional args.")
     parser.add_argument("-q", "--query", default="in:inbox", help="Gmail search query for `list`/`clean`.")
@@ -343,6 +371,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max", type=int, default=10, help="Max results for `list`/`search` (default: 10).")
     parser.add_argument("--max-clean", type=int, default=500, help="Safety cap for `clean` (default: 500).")
     parser.add_argument("--apply", action="store_true", help="Actually move matched messages to Trash in `clean`.")
+    parser.add_argument("--keep-inbox", action="store_true", help="Add label in `move` without removing INBOX.")
     parser.add_argument("--hash", type=int, default=None, help="Stream attachment index to SHA256 + static checks.")
     parser.add_argument("--download", type=int, default=None, help="Save attachment index into ./quarantine/.")
     parser.add_argument("--check-hash", action="store_true", help="Opt-in VT hash-only lookup.")
@@ -370,6 +399,12 @@ def main(argv: list[str] | None = None) -> int:
                 print('tetti: error: usage: tetti search "<gmail query>" [--max N]', file=sys.stderr)
                 return 2
             return _cmd_list(query=" ".join(args.extra), max_results=args.max)
+
+        if args.target == "labels":
+            return _cmd_labels()
+
+        if args.target == "move":
+            return _cmd_move(args)
 
         if args.target == "attach":
             if not args.extra:

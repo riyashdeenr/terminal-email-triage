@@ -284,3 +284,45 @@ class GmailSource:
             service.users().messages().trash(userId="me", id=msg_id).execute()
             count += 1
         return count
+
+    def list_labels(self) -> list[dict[str, str]]:
+        """List Gmail labels/folders (works with gmail.readonly)."""
+        service = self._get_service()
+        resp = service.users().labels().list(userId="me").execute()
+        return [
+            {
+                "id": str(lbl.get("id", "")),
+                "name": str(lbl.get("name", "")),
+                "type": str(lbl.get("type", "")),
+            }
+            for lbl in resp.get("labels") or []
+        ]
+
+    def move_to_label(
+        self,
+        msg_ids: list[str],
+        label_name: str,
+        *,
+        remove_inbox: bool = True,
+    ) -> tuple[int, str]:
+        """Apply a label by name (case-insensitive) and optionally remove INBOX."""
+        if not msg_ids:
+            return 0, label_name
+        service = self._get_service()
+        labels = self.list_labels()
+        target = next(
+            (lbl for lbl in labels if lbl["name"].lower() == label_name.lower() or lbl["id"].lower() == label_name.lower()),
+            None,
+        )
+        if not target:
+            raise ValueError(f"Label not found: '{label_name}'. Run `tetti labels` to see available names.")
+
+        body: dict[str, Any] = {
+            "ids": msg_ids,
+            "addLabelIds": [target["id"]],
+        }
+        if remove_inbox and target["id"] != "INBOX":
+            body["removeLabelIds"] = ["INBOX"]
+
+        service.users().messages().batchModify(userId="me", body=body).execute()
+        return len(msg_ids), target["name"]

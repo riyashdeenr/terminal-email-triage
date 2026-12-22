@@ -5,6 +5,7 @@ Falls back cleanly to plain text if `rich` is unavailable (e.g. minimal offline 
 
 from __future__ import annotations
 
+from email.utils import parseaddr, parsedate_to_datetime
 from typing import TYPE_CHECKING
 
 from tetti.headers import HeaderReport
@@ -71,19 +72,73 @@ def _risk_badge(flags: list[str], spf: str, dmarc: str) -> tuple[str, str]:
     return "CLEAR (VERIFY INTENT)", f"bold {C_GREEN}"
 
 
+def _sender_domain(sender_raw: str) -> str:
+    _, addr = parseaddr(strip_ansi(sender_raw))
+    if "@" in addr:
+        return addr.rsplit("@", 1)[-1].lower()
+    return strip_ansi(sender_raw)
+
+
+def _short_date(date_raw: str) -> str:
+    if not date_raw:
+        return ""
+    try:
+        dt = parsedate_to_datetime(date_raw)
+        return dt.strftime("%b %d")
+    except Exception:
+        return date_raw[:6]
+
+
+def print_labels_table(labels: list[dict[str, str]]) -> None:
+    """Render Gmail labels/folders in a compact retro-hacker table."""
+    if not _HAS_RICH:
+        for lbl in labels:
+            print(f"{lbl.get('name', ''):<30} ({lbl.get('type', '')})")
+        return
+
+    console = Console()
+    header = Text()
+    header.append("[ TETTI ]", style=f"bold {C_GREEN}")
+    header.append(" :: ", style=C_DIM)
+    header.append(f"{len(labels)} label(s)", style=C_CYAN)
+    console.print(header)
+
+    table = Table(
+        box=box.SQUARE,
+        border_style=C_BORDER,
+        header_style=f"bold {C_GREEN}",
+        show_lines=False,
+        expand=False,
+    )
+    table.add_column("LABEL", style=C_CYAN, no_wrap=True)
+    table.add_column("TYPE", style=C_DIM, no_wrap=True)
+    for lbl in sorted(labels, key=lambda x: (x.get("type", ""), x.get("name", "").lower())):
+        table.add_row(strip_ansi(lbl.get("name", "")), lbl.get("type", ""))
+    console.print(table)
+    console.print(
+        Text.assemble(
+            ("  browse: ", C_DIM),
+            ('tetti list -q "label:<NAME>"', C_CYAN),
+            ("   move: ", C_DIM),
+            ("tetti move <ID> <NAME>", C_CYAN),
+        )
+    )
+
+
 def print_envelope_table(envelopes: list[EnvelopeSummary], query: str) -> None:
-    """Render Gmail inbox / search results in a crisp retro-hacker table."""
+    """Render Gmail inbox / search results in a crisp 1-line-per-row retro-hacker table."""
     if not _HAS_RICH:
         if not envelopes:
             print("(no matching messages)")
             return
-        print(f"{'ID':<18} {'F':<3} {'FROM':<32} {'SUBJECT'}")
+        print(f"{'ID':<18} {'F':<3} {'DATE':<7} {'FROM':<24} {'SUBJECT'}")
         print("-" * 92)
         for env in envelopes:
             flag = "@" if env.has_attachment else " "
             flag = ("*" if "UNREAD" in env.label_ids else " ") + flag
             print(
-                f"{env.message_id:<18} {flag:<3} {strip_ansi(env.sender)[:30]:<32} {strip_ansi(env.subject)[:45]}"
+                f"{env.message_id:<18} {flag:<3} {_short_date(env.date):<7} "
+                f"{_sender_domain(env.sender)[:22]:<24} {strip_ansi(env.subject)[:45]}"
             )
         return
 
@@ -105,21 +160,23 @@ def print_envelope_table(envelopes: list[EnvelopeSummary], query: str) -> None:
         header_style=f"bold {C_GREEN}",
         show_lines=False,
         pad_edge=True,
-        expand=False,
+        expand=True,
     )
-    table.add_column("ID", style=C_CYAN, no_wrap=True)
+    table.add_column("ID", style=C_CYAN, no_wrap=True, width=16)
     table.add_column("FL", style=C_AMBER, no_wrap=True, width=2)
-    table.add_column("FROM", max_width=32, overflow="ellipsis")
-    table.add_column("SUBJECT", max_width=52, overflow="ellipsis")
+    table.add_column("DATE", style=C_DIM, no_wrap=True, width=6)
+    table.add_column("FROM", style=C_CYAN, no_wrap=True, max_width=24, overflow="ellipsis")
+    table.add_column("SUBJECT", ratio=1, no_wrap=True, overflow="ellipsis")
 
     for env in envelopes:
         is_unread = "UNREAD" in env.label_ids
         fl = ("*" if is_unread else " ") + ("@" if env.has_attachment else " ")
-        subj_style = f"bold white" if is_unread else ""
+        subj_style = "bold white" if is_unread else ""
         table.add_row(
             env.message_id,
             fl,
-            strip_ansi(env.sender),
+            _short_date(env.date),
+            _sender_domain(env.sender),
             Text(strip_ansi(env.subject), style=subj_style),
         )
 
@@ -133,7 +190,7 @@ def print_envelope_table(envelopes: list[EnvelopeSummary], query: str) -> None:
             ("next: ", C_DIM),
             ("tetti <ID>", C_CYAN),
             ("   search: ", C_DIM),
-            ("tetti search \"from:...\"", C_CYAN),
+            ('tetti search "from:..."', C_CYAN),
         )
     )
 
