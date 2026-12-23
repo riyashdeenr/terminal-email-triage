@@ -1,105 +1,136 @@
 # TETTI — Terminal Email Triage & Threat Intelligence
 
-A cross-platform (Windows & Kali Linux), offline-first, terminal-native email triage and threat intelligence CLI. **TETTI** runs as a standalone Python command (`tetti`) with a thin, swappable source adapter—starting with local `.eml` files and the **Gmail API**, with **[Himalaya](https://pimalaya.org/himalaya/)** as an optional later backend.
+A cross-platform (Windows & Kali Linux), offline-first, terminal-native email triage and threat intelligence CLI with a retro-hacker `rich` interface. **TETTI** runs as a standalone Python command (`tetti`) with a thin, swappable source adapter—built for **local `.eml` files** and the **Gmail API**, with **[Himalaya](https://pimalaya.org/himalaya/)** reserved as an optional Phase 2 backend.
 
 ---
 
 ## 1. Core Principles
 
-1. **Offline-First & Plain-Text Safe:**
+1. **Offline-First & Zero Remote Rendering:**
    - Default triage makes **zero external API calls** and renders zero HTML, CSS, or remote images.
-   - Strips ANSI/OSC escape sequences (including OSC 8 clickable hyperlinks) before printing to the terminal.
+   - Strips ANSI/OSC escape sequences (including OSC 8 clickable hyperlinks) before printing.
    - Defangs URLs (`hxxps://target[.]com`), bare domains/IPs, and flags IDN/punycode homographs.
-   - Parses HTML strictly **offline** (no rendering) to expose deceptive `anchor text -> actual href` mismatches.
+   - Extracts visible text from HTML-only emails strictly **offline** via stdlib `HTMLParser` (drops `<head>`, `<script>`, `<style>`, `<noscript>`, `<title>`, `<svg>`).
+   - Audits HTML `<a href>` vs anchor text mismatches and tracks **Privacy Shield** metrics (remote images not fetched, likely 1x1 pixels, external CSS loads blocked, tracking params collapsed, redirectors, known tracker/ESP vendors).
 
-2. **Lightweight Triage & Explicit Attachment Handling:**
-   - Listing envelopes and triaging messages fetch headers and text only by default.
-   - Attachments are **never** fetched, hashed, or saved to `./quarantine/` unless explicitly requested.
+2. **Least-Privilege Gmail OAuth2 & Attachment Separation:**
+   - Daily triage (`list`, `search`, `labels`, `<ID>`, `attach`) uses **`token.json`** (`gmail.readonly`).
+   - Mutating hygiene commands (`move`, `mark-read`, `clean`) use a **separate `token_modify.json`** (`gmail.modify`).
+   - Gmail API `format="metadata"` and `format="full"` keep attachment bytes on Google's servers until explicitly fetched via `tetti attach`.
 
-3. **Decoupled & Cross-Platform (Windows + Kali Linux):**
-   - Pure Python 3 standard-library core packaged via `pyproject.toml` as the `tetti` CLI.
-   - Only files under `src/tetti/sources/` know how messages are retrieved. Everything else operates on standard RFC 822 / `email.message.Message` objects.
-   - Local `.eml` support (`tetti --eml sample.eml`) works out of the box with no mail client or network access.
-   - Gmail API (`sources/gmail_api.py`) gives least-privilege OAuth2 (`gmail.readonly` → `gmail.modify`) and guaranteed attachment separation without pulling base64 payloads over IMAP.
-   - Himalaya (`sources/himalaya.py`) can be added later via `subprocess.run(..., capture_output=True)` if non-Gmail IMAP or terminal compose/reply is needed.
-
-4. **Opt-In Threat Intelligence (Day 1):**
-   - Explicit flags (`--check-ip`, `--check-url`, `--check-hash`) query AbuseIPDB / VirusTotal only when you choose.
-   - Strips query strings/fragments before URL lookups (prevents leaking tokens or triggering tracking links).
+3. **Opt-In Threat Intelligence:**
+   - External lookups (`--check-ip`, `--check-url`, `--check-hash`) run **only** when explicitly requested.
+   - Strips query strings/fragments from URLs before lookup (no leaked tokens or triggered tracking links).
    - Hash-only for attachments (never uploads file bytes).
-   - Local TTL cache to respect free-tier API rate limits (e.g., VirusTotal ~4 req/min).
-   - API keys loaded from environment variables (`VT_API_KEY`, `ABUSEIPDB_API_KEY`) or OS keyring—never hardcoded.
+   - Local 24h TTL cache (`~/.cache/tetti/intel_cache.json`) protects free-tier API quotas.
+   - API keys loaded from env vars (`ABUSEIPDB_API_KEY`, `VT_API_KEY`) first, then `~/.config/tetti/intel.json` (UTF-8 BOM safe).
 
-5. **Safe Bulk Hygiene:**
-   - Paginated across all pages (never silently stops at page 1).
-   - Dry-run by default and **move-to-Trash only** (no silent permanent deletion).
+4. **Decoupled & Cross-Platform (Windows + Kali Linux):**
+   - Pure Python 3 stdlib core + lightweight `rich` UI (with automatic plain-text fallback and `--plain`).
+   - Only `src/tetti/sources/` knows how messages are retrieved (`eml_file.py`, `gmail_api.py`).
 
 ---
 
-## 2. CLI Preview
+## 2. Install & Setup
+
+### Windows
+```powershell
+git clone https://github.com/riyashdeenr/terminal-email-triage.git
+cd terminal-email-triage
+pip install -e ".[gmail]"
+```
+
+### Kali Linux (PEP 668 safe)
+```bash
+git clone https://github.com/riyashdeenr/terminal-email-triage.git
+cd terminal-email-triage
+pipx install -e ".[gmail]"
+```
+
+### Local Config (`~/.config/tetti/` — outside git)
+```text
+~/.config/tetti/
+├── credentials.json      # Google Cloud Desktop OAuth client (publish app to "In Production" to avoid 7-day expiry)
+├── token.json            # Auto-created on first readonly command (`tetti list`)
+├── token_modify.json     # Auto-created on first modify command (`tetti move` / `mark-read` / `clean --apply`)
+└── intel.json            # Optional: {"vt_api_key": "...", "abuseipdb_api_key": "..."}
+```
+
+*(Note: env vars `VT_API_KEY` and `ABUSEIPDB_API_KEY` override `intel.json` if set. On Windows, UTF-8 BOM in `intel.json` is handled automatically.)*
+
+---
+
+## 3. CLI Reference
 
 ```text
-tetti --eml sample.eml             # Phase 0: Triage a local .eml file (offline, no auth)
-tetti list                         # Phase 1: List recent Gmail messages (headers only)
-tetti 412                          # Phase 1: Offline triage of Gmail message
-tetti 412 --check-ip --check-url   # Phase 1: Opt-in threat intel lookups
-tetti attach 412                   # Phase 1: List / explicitly hash / quarantine attachments
-tetti clean --from "promo@..."     # Phase 1: Paginated bulk move-to-Trash (dry-run by default)
+# Browse & search (gmail.readonly)
+tetti list --max 10                        # 1-line domain-only inbox table
+tetti search "from:cloudflare" --max 10    # Gmail search query
+tetti labels                               # List all Gmail folders/labels
+tetti list -q "label:LEGACY" --max 10      # Browse a specific label/folder
+
+# Triage (offline by default)
+tetti <MSG_ID>                             # Full retro-hacker triage report
+tetti <MSG_ID> --full-urls                 # Show uncollapsed tracking query strings
+tetti <MSG_ID> --plain                     # Plain-text output (no rich panels)
+tetti <MSG_ID> --iocs                      # Compact defanged IOC export
+tetti <MSG_ID> --json                      # Machine-readable JSON (pipe to jq)
+tetti --eml path/to/sample.eml             # Offline local .eml triage (no auth)
+
+# Opt-in threat intel
+tetti <MSG_ID> --check-ip --check-url      # AbuseIPDB + VirusTotal (URLs query-stripped)
+
+# Attachments (explicit opt-in only)
+tetti attach <MSG_ID>                      # List attachment metadata ([0], [1], ...)
+tetti attach <MSG_ID> --hash 0 --check-hash # Stream in-memory SHA256 + static PDF/macro checks + VT hash lookup
+tetti attach <MSG_ID> --download 0         # Save to ./quarantine/<id>_<name>.quarantine
+
+# Hygiene (uses separate token_modify.json / gmail.modify)
+tetti move <MSG_ID> LEGACY                 # Move to label (removes INBOX)
+tetti move <MSG_ID> LEGACY --keep-inbox    # Tag without removing INBOX
+tetti mark-read <MSG_ID>                   # Remove UNREAD label (sender NOT notified)
+tetti clean --from "marketing@..."         # Paginated dry-run scan
+tetti clean --from "marketing@..." --apply # Move matches to Trash (never permanent delete)
 ```
 
 ---
 
-## 3. Repository Layout
+## 4. Repository Layout
 
 ```text
 terminal-email-triage/
-├── README.md                   # Vision, CLI surface, and v1 roadmap
-├── ARCHITECTURE.md             # Honest threat model, adapter design, and known gotchas
-├── pyproject.toml              # Exposes the `tetti` CLI command
+├── README.md                   # Overview, setup, CLI reference, roadmap
+├── ARCHITECTURE.md             # Threat model, adapter contract, known gotchas
+├── pyproject.toml              # Exposes `tetti` CLI + optional `[gmail]` extras
 ├── config/
-│   └── himalaya.toml.example   # Gmail config template (auth command, no plaintext password)
-├── src/
-│   └── tetti/
-│       ├── cli.py              # Entry point (`tetti ...`)
-│       ├── headers.py          # Trusted authserv-id checks + top-down Received walk
-│       ├── sanitize.py         # ANSI/OSC strip, defang, homographs, offline HTML href audit
-│       ├── intel.py            # Opt-in AbuseIPDB / VirusTotal + local TTL cache
-│       └── sources/
-│           ├── eml_file.py     # Phase 0: Local .eml adapter
-│           ├── gmail_api.py    # Phase 1: Primary Gmail API adapter (OAuth2)
-│           └── himalaya.py     # Phase 2 (optional): Himalaya IMAP adapter
-└── quarantine/                 # Git-ignored folder for explicitly downloaded attachments
+│   └── himalaya.toml.example   # Reserved for optional Phase 2 Himalaya backend
+├── src/tetti/
+│   ├── cli.py                  # Command parser & orchestration
+│   ├── ui.py                   # Retro-hacker rich UI + plain-text fallback
+│   ├── headers.py              # mx.google.com auth, CF forwarding, hop timeline
+│   ├── sanitize.py             # ANSI strip, defang, homographs, Privacy Shield, HTML->text
+│   ├── attach_check.py         # Static in-memory PDF / macro / double-ext checks
+│   ├── intel.py                # Opt-in AbuseIPDB / VirusTotal + 24h TTL cache
+│   └── sources/
+│       ├── eml_file.py         # Local .eml adapter
+│       └── gmail_api.py        # Gmail API adapter (readonly + modify tokens)
+├── tests/                      # 22 stdlib unit tests + synthetic .eml fixtures
+└── quarantine/                 # Git-ignored folder for explicitly downloaded files
 ```
 
 ---
 
-## 4. Phased Execution Roadmap (v1 — Single User, Gmail First)
+## 5. Roadmap Status
 
-### Phase 0: Offline Core & Local `.eml` Proof
-- [ ] Add `pyproject.toml` and install editable (`pip install -e .` on Windows, `pipx install -e .` on Kali for PEP 668 compatibility).
-- [ ] Implement `sources/eml_file.py` (`tetti --eml sample.eml`).
-- [ ] Implement `headers.py` (Gmail `trusted_authserv_id = "mx.google.com"`, top-down `Received:` walk, `From`/`Reply-To`/`Return-Path` mismatch flags).
-- [ ] Implement `sanitize.py` (ANSI/OSC stripping, URL/domain/IP defanging, punycode/homograph detection, offline HTML `href` vs anchor mismatch audit).
-- [ ] Verify against clean and phishing-style `.eml` test fixtures (zero network, zero auth).
-
-### Phase 1: Gmail API Adapter (Read-Only → Modify) + Opt-In Intel
-- [ ] Set up personal Google Cloud project, enable Gmail API, configure OAuth consent screen (**Desktop app**), and publish app to **In Production** (avoids 7-day Testing-mode refresh token expiry).
-- [ ] Implement `sources/gmail_api.py` starting with **`gmail.readonly`** scope (`tetti list`, `tetti <id>`, `tetti attach` list/hash-only via `attachments.get`).
-- [ ] Implement `intel.py` (`--check-ip`, `--check-url`, `--check-hash`) with query-string/fragment stripping, local TTL cache, and graceful fallback when API keys are unset.
-- [ ] Once trusted, add `gmail.modify` scope for `tetti clean` (paginated, dry-run default, move-to-Trash only).
-
-### Phase 2: Himalaya Adapter *(Optional / Trigger-Based)*
-- [ ] Add `sources/himalaya.py` only if needed for non-Gmail IMAP mailboxes or terminal compose/reply/send.
-- [ ] Configure `%APPDATA%\himalaya\config.toml` (Windows) or `~/.config/himalaya/config.toml` (Kali) from [himalaya.toml.example](config/himalaya.toml.example) using `backend.auth.cmd`.
-
-### Phase 3: Deep Attachment Workflow *(Optional)*
-- [ ] Document safe PDF/document handling (e.g., Dangerzone or isolated VM).
-- [ ] Optional offline QR-code ("quishing") decoding on explicitly downloaded images.
+- **Phase 0 — Offline Core & `.eml` Proof:** ✅ Complete
+- **Phase 1 — Gmail API (`readonly` + `modify`), Opt-In Intel, Privacy Shield & Retro-Hacker UI:** ✅ Complete (22/22 unit tests passing, live-verified against Gmail, AbuseIPDB, and VirusTotal)
+- **Phase 2 — Himalaya Adapter *(Optional / Deferred)*:** Add `sources/himalaya.py` only if needed for non-Gmail IMAP mailboxes or terminal compose/reply/send.
+- **Phase 3 — Deep Attachment Workflow *(Optional / Deferred)*:** Dangerzone/VM viewing docs and offline QR-code ("quishing") decoding.
 
 ---
 
-## 5. Key References
-- **Himalaya Documentation:** [https://pimalaya.org/himalaya/](https://pimalaya.org/himalaya/)
-- **Himalaya GitHub Repo:** [https://github.com/pimalaya/himalaya](https://github.com/pimalaya/himalaya)
+## 6. Key References
+- **Gmail API Reference:** [https://developers.google.com/workspace/gmail/api](https://developers.google.com/workspace/gmail/api)
 - **RFC 5322 (Internet Message Format):** Email headers & MIME structure.
+- **Himalaya Documentation (optional Phase 2):** [https://pimalaya.org/himalaya/](https://pimalaya.org/himalaya/)
 - **Dangerzone (PDF Sanitization):** [https://dangerzone.rocks/](https://dangerzone.rocks/)
