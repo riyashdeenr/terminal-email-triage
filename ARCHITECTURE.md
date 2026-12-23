@@ -23,7 +23,6 @@ This document records the threat model, residual risks, decoupled adapter design
 - **QR codes in images ("quishing"):** Invisible in text mode; planned as a possible opt-in offline decoder after hardening.
 - **Compressed PDF `FlateDecode` object streams:** `attach_check.py` checks raw PDF markers (`/JavaScript`, `/OpenAction`, `/Launch`, `/EmbeddedFile`) and inspects `.zip`/OOXML contents via stdlib `zipfile`, but does not decompress PDF streams.
 - **CSS hidden/invisible text:** No full CSS layout engine; `BODY_DIVERGENCE_WARNING` catches obvious `text/plain` vs `text/html` mismatches, but subtle white-on-white or zero-font-size lures can evade text-only checks.
-- **Gmail `list` N+1 calls:** `tetti list` fetches metadata per message ID sequentially (fast for `--max 10`, slower for large lists).
 - **OS-level disk artifacts:** Pagefile/swap, terminal scrollback, and shell transcript logs can still touch disk even when TETTI itself writes 0 bytes.
 - **Full automated sandboxing:** TETTI flags risk and quarantines files; detonating or sanitizing suspicious PDFs/binaries belongs in Dangerzone or an isolated VM.
 - **Full mail-client features (compose/reply/send/drafts):** Intentionally excluded from v1 (belongs in optional Phase 2 Himalaya).

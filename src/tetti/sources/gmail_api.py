@@ -185,7 +185,7 @@ class GmailSource:
         return self._service
 
     def list_envelopes(self, query: str = "in:inbox", max_results: int = 10) -> list[EnvelopeSummary]:
-        """List recent message envelopes using metadata only (no bodies or attachments)."""
+        """List recent message envelopes using batched metadata calls (no bodies/attachments)."""
         service = self._get_service()
         resp = (
             service.users()
@@ -194,21 +194,42 @@ class GmailSource:
             .execute()
         )
         items = resp.get("messages") or []
-        summaries: list[EnvelopeSummary] = []
+        if not items:
+            return []
 
-        for item in items:
-            msg_id = item["id"]
-            detail = (
-                service.users()
-                .messages()
-                .get(
-                    userId="me",
-                    id=msg_id,
-                    format="metadata",
-                    metadataHeaders=["From", "Subject", "Date"],
+        ordered_ids = [item["id"] for item in items]
+        details_by_id: dict[str, dict[str, Any]] = {}
+
+        def _make_callback(msg_id: str):
+            def _cb(_request_id: str, response: dict[str, Any] | None, exception: Exception | None) -> None:
+                if exception is None and isinstance(response, dict):
+                    details_by_id[msg_id] = response
+
+            return _cb
+
+        chunk_size = 50
+        for start in range(0, len(ordered_ids), chunk_size):
+            chunk = ordered_ids[start : start + chunk_size]
+            batch = service.new_batch_http_request()
+            for msg_id in chunk:
+                req = (
+                    service.users()
+                    .messages()
+                    .get(
+                        userId="me",
+                        id=msg_id,
+                        format="metadata",
+                        metadataHeaders=["From", "Subject", "Date"],
+                    )
                 )
-                .execute()
-            )
+                batch.add(req, callback=_make_callback(msg_id))
+            batch.execute()
+
+        summaries: list[EnvelopeSummary] = []
+        for msg_id in ordered_ids:
+            detail = details_by_id.get(msg_id)
+            if not detail:
+                continue
             payload = detail.get("payload") or {}
             hmap = _header_map(payload)
             summaries.append(
