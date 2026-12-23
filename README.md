@@ -112,7 +112,8 @@ terminal-email-triage/
 ## 4. Roadmap Status
 
 - **Phase 0 — Offline Core & `.eml` Proof:** ✅ Complete
-- **Phase 1 — Gmail API, Opt-In Intel, Privacy Shield, Hardening & Offline QR:** ✅ Complete (**43/43 unit tests passing**, live-verified against Gmail, AbuseIPDB, and VirusTotal)
+- **Phase 1 — Gmail API, Opt-In Intel, Privacy Shield, Hardening & Offline QR:** ✅ Complete (**45/45 unit tests passing**, live-verified on Windows against Gmail, AbuseIPDB, and VirusTotal)
+  - ⏳ *Pending:* Live smoke test on Linux (Kali).
 - **Phase 2 — Himalaya Adapter *(Optional / Deferred)*:** Add `sources/himalaya.py` only if needed for non-Gmail IMAP mailboxes or terminal compose/reply/send.
 - **Phase 3 — Extras *(Optional / Deferred)*:** Nested `message/rfc822` recursive triage, global quarantine directory, Dangerzone/VM viewing docs.
 
