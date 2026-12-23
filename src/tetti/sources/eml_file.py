@@ -78,3 +78,20 @@ def load_eml(path: str | Path) -> ParsedMessage:
         text_html="\n".join(html_parts).strip(),
         attachments=attachments,
     )
+
+
+def read_eml_attachment_bytes(path: str | Path, attachment_index: int) -> bytes:
+    """Read a specific attachment's decoded bytes from a local .eml file in memory."""
+    eml_path = Path(path)
+    msg = BytesParser(policy=policy.default).parsebytes(eml_path.read_bytes())
+    idx = 0
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        disposition = (part.get_content_disposition() or "").lower()
+        filename = part.get_filename()
+        if disposition == "attachment" or filename:
+            if idx == attachment_index:
+                return part.get_payload(decode=True) or b""
+            idx += 1
+    raise IndexError(f"Attachment index {attachment_index} out of range for {eml_path}")

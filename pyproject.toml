@@ -18,6 +18,10 @@ gmail = [
     "google-auth-oauthlib>=1.2",
     "google-auth-httplib2>=0.2",
 ]
+qr = [
+    "opencv-python-headless>=4.8",
+    "numpy>=1.24",
+]
 
 [project.scripts]
 tetti = "tetti.cli:main"

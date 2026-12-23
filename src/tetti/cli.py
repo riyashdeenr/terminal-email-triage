@@ -18,6 +18,7 @@ from tetti.headers import (
     analyze_headers,
 )
 from tetti.intel import check_hash, check_ip, check_url, strip_url_for_lookup
+from tetti.qr_check import analyze_qr_payload, decode_qr_bytes, is_image_attachment
 from tetti.sanitize import (
     audit_html_links,
     check_body_divergence,
@@ -26,7 +27,7 @@ from tetti.sanitize import (
     extract_urls_and_homographs,
     strip_ansi,
 )
-from tetti.sources.eml_file import ParsedMessage, load_eml
+from tetti.sources.eml_file import ParsedMessage, load_eml, read_eml_attachment_bytes
 from tetti.sources.gmail_api import (
     DEFAULT_MODIFY_TOKEN_PATH,
     GMAIL_MODIFY_SCOPES,
@@ -268,12 +269,63 @@ def _cmd_list(query: str, max_results: int) -> int:
     return 0
 
 
+def _scan_qr_attachments(
+    parsed: ParsedMessage,
+    fetch_bytes,
+    *,
+    full_urls: bool = False,
+    do_check_url: bool = False,
+    use_cache: bool = True,
+) -> int:
+    """Offline QR scan on attached/inline MIME images (never fetches remote URLs)."""
+    img_atts = [
+        (idx, att)
+        for idx, att in enumerate(parsed.attachments)
+        if is_image_attachment(att.filename, att.content_type)
+    ]
+    if not img_atts:
+        print(f"No image attachments/inline images on {parsed.message_id} to scan for QR codes.")
+        return 0
+
+    print(f"[QR SCAN — OFFLINE] Scanning {len(img_atts)} MIME image(s) (remote URLs NOT fetched):")
+    found_any = False
+    for idx, att in img_atts:
+        data = fetch_bytes(idx, att)
+        payloads = decode_qr_bytes(data)
+        if not payloads:
+            print(f"  [{idx}] {strip_ansi(att.filename)}: no QR code detected")
+            continue
+        found_any = True
+        print(f"  [{idx}] {strip_ansi(att.filename)}: {len(payloads)} QR code(s) decoded")
+        for raw in payloads:
+            finding = analyze_qr_payload(raw, full_urls=full_urls)
+            tag = "[SUSPICIOUS]" if finding.suspicious else "[QR]"
+            print(f"      {tag} {finding.display_payload}")
+            for reason in finding.reasons:
+                print(f"          └─ {reason}")
+            if do_check_url and finding.is_url:
+                res = check_url(finding.raw_payload, use_cache=use_cache)
+                print(f"          Intel ({res.provider}): {res.summary}")
+    if not found_any:
+        print("  (no QR payloads found)")
+    return 0
+
+
 def _cmd_attach(args: argparse.Namespace) -> int:
     source = GmailSource()
     parsed = source.fetch_message(args.msg_id)
     if not parsed.attachments:
         print(f"No attachments on message {args.msg_id}.")
         return 0
+
+    if args.scan_qr:
+        return _scan_qr_attachments(
+            parsed,
+            lambda _idx, att: source.fetch_attachment(args.msg_id, att.attachment_id),
+            full_urls=args.full_urls,
+            do_check_url=args.check_url,
+            use_cache=not args.no_cache,
+        )
 
     if args.hash is None and args.download is None:
         print(f"Attachments on {args.msg_id} (NOT downloaded):")
@@ -415,6 +467,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hash", type=int, default=None, help="Stream attachment index to SHA256 + static checks.")
     parser.add_argument("--download", type=int, default=None, help="Save attachment index into ./quarantine/.")
     parser.add_argument("--check-hash", action="store_true", help="Opt-in VT hash-only lookup.")
+    parser.add_argument("--scan-qr", action="store_true", help="Opt-in offline QR scan on MIME image attachments.")
     return parser
 
 
@@ -428,7 +481,17 @@ def main(argv: list[str] | None = None) -> int:
             if not eml_path.is_file():
                 print(f"tetti: error: file not found: {eml_path}", file=sys.stderr)
                 return 2
-            _emit_report(load_eml(eml_path), args)
+            parsed = load_eml(eml_path)
+            _emit_report(parsed, args)
+            if args.scan_qr:
+                print()
+                _scan_qr_attachments(
+                    parsed,
+                    lambda idx, _att: read_eml_attachment_bytes(eml_path, idx),
+                    full_urls=args.full_urls,
+                    do_check_url=args.check_url,
+                    use_cache=not args.no_cache,
+                )
             return 0
 
         if args.target == "list":
