@@ -54,15 +54,15 @@ class TestPrivacyShieldAndForwarding(unittest.TestCase):
     def test_cloudflare_email_routing_forwarding_suppressed(self) -> None:
         raw = (
             b"From: LinkedIn <notifications-noreply@linkedin.com>\r\n"
-            b"Return-Path: <cfbounces+ndrdrop@rahmanr.com>\r\n"
+            b"Return-Path: <cfbounces+ndrdrop@forwarded.example>\r\n"
             b"Authentication-Results: mx.google.com; spf=pass; dkim=pass; dmarc=pass\r\n"
             b"Received: from cf.example ([104.30.8.43]) by mx.google.com with ESMTPS\r\n"
             b"\r\n"
             b"Hello\r\n"
         )
         msg = BytesParser(policy=policy.default).parsebytes(raw)
-        h = analyze_headers(msg)
-        self.assertEqual(h.forwarded_via, "Cloudflare Email Routing (rahmanr.com)")
+        h = analyze_headers(msg, trusted_forward_domains=("forwarded.example",))
+        self.assertEqual(h.forwarded_via, "Cloudflare Email Routing (forwarded.example)")
         self.assertFalse(any("RETURN_PATH_DOMAIN_MISMATCH" in f for f in h.flags))
 
 

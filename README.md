@@ -33,7 +33,8 @@ pipx install -e ".[gmail]"         # Or ".[gmail,qr]" for offline QR scanning
 ├── credentials.json      # Google Cloud Desktop OAuth client (publish app to "In Production")
 ├── token.json            # Auto-created on first readonly command (`tetti list`)
 ├── token_modify.json     # Auto-created on first modify command (`tetti move` / `mark-read` / `clean --apply`)
-└── intel.json            # Optional: {"vt_api_key": "...", "abuseipdb_api_key": "..."}
+├── intel.json            # Optional: {"vt_api_key": "...", "abuseipdb_api_key": "..."}
+└── config.json           # Optional: {"trusted_forward_domains": ["yourdomain.com"]}
 ```
 
 - **Least privilege:** Daily triage uses `token.json` (`gmail.readonly`); `move`, `mark-read`, and `clean --apply` use a separate `token_modify.json` (`gmail.modify`). Both are `chmod 0600` on POSIX/Kali.
@@ -122,7 +123,8 @@ terminal-email-triage/
 python -m unittest discover -s tests -v
 ```
 
-## 6. Key References
+## 6. License & Key References
+- **License:** GNU Affero General Public License v3.0 ([LICENSE](LICENSE))
 - **Gmail API Reference:** [https://developers.google.com/workspace/gmail/api](https://developers.google.com/workspace/gmail/api)
 - **MITRE ATT&CK Enterprise:** [https://attack.mitre.org/](https://attack.mitre.org/)
 - **RFC 5322 (Internet Message Format):** Email headers & MIME structure.

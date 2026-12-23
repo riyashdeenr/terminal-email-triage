@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Terminal Email Triage & Threat Intelligence — offline-first, cross-platform CLI."
 readme = "README.md"
 requires-python = ">=3.10"
+license = { text = "AGPL-3.0-only" }
 dependencies = [
     "rich>=13.0",
 ]

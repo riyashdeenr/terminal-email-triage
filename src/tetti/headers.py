@@ -10,7 +10,7 @@ from email.message import EmailMessage
 from email.utils import parseaddr, parsedate_to_datetime
 
 DEFAULT_TRUSTED_AUTHSERV_ID = "mx.google.com"
-DEFAULT_FORWARD_DOMAINS: tuple[str, ...] = ("rahmanr.com",)
+DEFAULT_FORWARD_DOMAINS: tuple[str, ...] = ()
 
 _IPV4_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
 _IPV6_RE = re.compile(r"\b([0-9a-fA-F:]{2,39})\b")

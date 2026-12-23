@@ -1,5 +1,5 @@
 From: Security Alert <alert@bank.example>
-To: rei@rahmanr.com
+To: user@example.com
 Subject: Account notice
 Date: Tue, 22 Dec 2026 12:00:00 +0800
 Authentication-Results: mx.google.com;
@@ -8,7 +8,7 @@ Authentication-Results: mx.google.com;
        dmarc=pass header.from=bank.example
 Received: from smtp.bank.example (smtp.bank.example [198.51.100.77])
         by mx.google.com with ESMTPS id qrs456
-        for <rei@rahmanr.com>; Tue, 22 Dec 2026 12:00:01 +0800
+        for <user@example.com>; Tue, 22 Dec 2026 12:00:01 +0800
 MIME-Version: 1.0
 Content-Type: multipart/mixed; boundary="BOUNDARY123"
 

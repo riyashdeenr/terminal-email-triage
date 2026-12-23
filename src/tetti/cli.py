@@ -12,6 +12,7 @@ from typing import Any
 
 from tetti import __version__
 from tetti.attach_check import inspect_attachment
+from tetti.config import get_forward_domains
 from tetti.headers import (
     DEFAULT_FORWARD_DOMAINS,
     DEFAULT_TRUSTED_AUTHSERV_ID,
@@ -231,7 +232,7 @@ def _emit_report(parsed: ParsedMessage, args: argparse.Namespace) -> None:
     fwd_domains = (
         tuple(d.strip().lower() for d in args.forward_domain.split(",") if d.strip())
         if args.forward_domain
-        else DEFAULT_FORWARD_DOMAINS
+        else get_forward_domains()
     )
     h, flags, html_links, intel_lines, shield = _analyze_all(
         parsed,
@@ -476,7 +477,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--forward-domain",
         default=None,
-        help="Comma-separated trusted forwarding domain(s) for Cloudflare cfbounces+ (default: rahmanr.com).",
+        help="Comma-separated trusted forwarding domain(s) for Cloudflare cfbounces+ (or set in ~/.config/tetti/config.json).",
     )
     parser.add_argument("--no-cache", action="store_true", help="Bypass 24h local intel cache.")
     parser.add_argument("--check-ip", action="store_true", help="Opt-in IP lookup (AbuseIPDB/VT).")

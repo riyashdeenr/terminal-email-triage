@@ -28,7 +28,7 @@ class TestHardening(unittest.TestCase):
     def test_cloudflare_steps_one_hop_upstream_and_suppresses_cf_auth_fatigue(self) -> None:
         raw = (
             b"From: Trezor <noreply@trezor.io>\r\n"
-            b"Return-Path: <cfbounces+ndrdrop@rahmanr.com>\r\n"
+            b"Return-Path: <cfbounces+ndrdrop@forwarded.example>\r\n"
             b"Authentication-Results: mx.google.com; spf=pass; dkim=pass; dmarc=pass\r\n"
             b"Authentication-Results: ba-bcf.cloudflare-email.net; spf=pass\r\n"
             b"Received: from (unknown) ([2002:a05:7108:80a9:b0:625:9a24:a4a2]) by 2002:a05:7108:80a9:b0:625:9a24:a4a2; Wed, 23 Dec 2026 00:00:26 +0000\r\n"
@@ -36,7 +36,10 @@ class TestHardening(unittest.TestCase):
             b"Received: from a3-23.smtp-out.eu-west-1.amazonses.com ([54.240.3.23]) by cloudflare-email.net with ESMTPS; Wed, 23 Dec 2026 00:00:24 +0000\r\n"
             b"\r\nHi\r\n"
         )
-        h = analyze_headers(BytesParser(policy=policy.default).parsebytes(raw))
+        h = analyze_headers(
+            BytesParser(policy=policy.default).parsebytes(raw),
+            trusted_forward_domains=("forwarded.example",),
+        )
         self.assertEqual(h.origin_ip, "54.240.3.23")
         self.assertEqual(h.relay_ip, "104.30.10.125")
         self.assertEqual(h.flags, [])
