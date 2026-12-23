@@ -60,6 +60,7 @@ class LinkFinding:
     reason: str
     tracking_param_count: int = 0
     is_redirector: bool = False
+    href_raw: str = ""
 
 
 @dataclass(frozen=True)
@@ -347,6 +348,7 @@ def audit_html_links(
                 reason="; ".join(reasons),
                 tracking_param_count=hidden_count,
                 is_redirector=is_redirector,
+                href_raw=clean_href,
             )
         )
 
@@ -398,3 +400,47 @@ def clean_body_whitespace(text: str) -> str:
             blank_run = 0
             collapsed.append(line)
     return "\n".join(collapsed).strip()
+
+
+_SKIP_TEXT_TAGS = frozenset({"head", "script", "style", "noscript", "title", "svg"})
+_BLOCK_TAGS = frozenset({"p", "div", "br", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "hr", "table", "section"})
+
+
+class _PlainTextExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in _SKIP_TEXT_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth == 0 and t in _BLOCK_TAGS:
+            self._chunks.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in _SKIP_TEXT_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+            return
+        if self._skip_depth == 0 and t in _BLOCK_TAGS:
+            self._chunks.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and data:
+            self._chunks.append(data)
+
+    def get_text(self) -> str:
+        return "".join(self._chunks)
+
+
+def html_to_plain_text(html: str) -> str:
+    """Safely extract text nodes from HTML strictly offline (no rendering, no fetches)."""
+    if not html:
+        return ""
+    parser = _PlainTextExtractor()
+    parser.feed(html)
+    parser.close()
+    return clean_body_whitespace(strip_ansi(parser.get_text()))

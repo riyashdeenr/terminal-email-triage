@@ -14,6 +14,7 @@ from tetti.sanitize import (
     PrivacyShield,
     clean_body_whitespace,
     defang_text,
+    html_to_plain_text,
     strip_ansi,
 )
 from tetti.sources.eml_file import ParsedMessage
@@ -293,9 +294,9 @@ def render_plain_report(
     lines.append("")
     lines.append("[ATTACHMENTS — NOT WRITTEN TO DISK]")
     if parsed.attachments:
-        for att in parsed.attachments:
+        for idx, att in enumerate(parsed.attachments):
             lines.append(
-                f"  - [{att.attachment_id}] {strip_ansi(att.filename)} ({att.content_type}, {att.size_bytes} bytes)"
+                f"  - [{idx}] {strip_ansi(att.filename)} ({att.content_type}, {att.size_bytes} bytes)"
             )
     else:
         lines.append("  (none)")
@@ -309,12 +310,15 @@ def render_plain_report(
             lines.append(f"  - {tag}{link.anchor_text} -> {link.href_defanged}{extra}")
 
     lines.append("")
-    lines.append("[SANITIZED BODY — DEFANGED]")
     if parsed.text_plain:
+        lines.append("[SANITIZED BODY — DEFANGED]")
         lines.append(clean_body_whitespace(defang_text(parsed.text_plain, full_urls=full_urls)))
     elif parsed.text_html:
-        lines.append("(no text/plain part; HTML was NOT rendered — see [HTML LINK AUDIT] above)")
+        lines.append("[SANITIZED BODY — FROM HTML, OFFLINE, DEFANGED]")
+        extracted = html_to_plain_text(parsed.text_html)
+        lines.append(clean_body_whitespace(defang_text(extracted, full_urls=full_urls)) or "(no visible text)")
     else:
+        lines.append("[SANITIZED BODY — DEFANGED]")
         lines.append("(empty body)")
     return "\n".join(lines)
 
@@ -471,12 +475,14 @@ def print_rich_report(
     # Attachments panel
     if parsed.attachments:
         att_text = Text()
-        for i, att in enumerate(parsed.attachments):
-            if i:
+        for idx, att in enumerate(parsed.attachments):
+            if idx:
                 att_text.append("\n")
-            att_text.append(f"[{att.attachment_id}] ", style=C_AMBER)
+            att_text.append(f"[{idx}] ", style=C_AMBER)
             att_text.append(strip_ansi(att.filename), style="bold white")
             att_text.append(f"  ({att.content_type}, {att.size_bytes} bytes)", style=C_DIM)
+        att_text.append("\n    inspect: ", style=C_DIM)
+        att_text.append(f"tetti attach {strip_ansi(parsed.message_id)} --hash 0 --check-hash", style=C_CYAN)
         console.print(
             Panel(
                 att_text,
@@ -518,15 +524,19 @@ def print_rich_report(
 
     # Sanitized Body panel
     if parsed.text_plain:
+        body_title = f"[bold {C_GREEN}]SANITIZED BODY (DEFANGED)[/]"
         body = clean_body_whitespace(defang_text(parsed.text_plain, full_urls=full_urls))
     elif parsed.text_html:
-        body = "(no text/plain part; HTML was NOT rendered — see [HTML LINK AUDIT] above)"
+        body_title = f"[bold {C_GREEN}]SANITIZED BODY (FROM HTML — OFFLINE, DEFANGED)[/]"
+        extracted = html_to_plain_text(parsed.text_html)
+        body = clean_body_whitespace(defang_text(extracted, full_urls=full_urls)) or "(no visible text)"
     else:
+        body_title = f"[bold {C_GREEN}]SANITIZED BODY (DEFANGED)[/]"
         body = "(empty body)"
     console.print(
         Panel(
             Text(body),
-            title=f"[bold {C_GREEN}]SANITIZED BODY (DEFANGED)[/]",
+            title=body_title,
             title_align="left",
             box=box.SQUARE,
             border_style=C_BORDER,

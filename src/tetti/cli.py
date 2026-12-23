@@ -70,16 +70,22 @@ def _analyze_all(
             intel_lines.append("  - IP: (no verified origin IP to query)")
     if do_check_url:
         raw_urls = extract_raw_urls(parsed.text_plain)
+        for link in html_links:
+            if link.href_raw and link.href_raw.lower().startswith(("http://", "https://")):
+                if link.href_raw not in raw_urls:
+                    raw_urls.append(link.href_raw)
         if not raw_urls:
-            intel_lines.append("  - URL: (no explicit http/https URLs in plain text)")
+            intel_lines.append("  - URL: (no explicit http/https URLs found)")
         seen_stripped: set[str] = set()
-        for raw_url in raw_urls[:5]:
+        for raw_url in raw_urls:
             stripped = strip_url_for_lookup(raw_url)
             if stripped in seen_stripped:
                 continue
             seen_stripped.add(stripped)
             res = check_url(raw_url)
             intel_lines.append(f"  - URL {defang_url(stripped)} ({res.provider}): {res.summary}")
+            if len(seen_stripped) >= 5:
+                break
 
     return h, flags, html_links, intel_lines, shield
 
