@@ -1,8 +1,9 @@
 """Lightweight static attachment risk checks (pure stdlib, in-memory).
 
-Note: PDF scanning uses raw byte markers only (compressed FlateDecode object
-streams are not decompressed in v1). ZIP and OOXML Office files are inspected
-via stdlib `zipfile` without extracting anything to disk.
+- PDF scanning checks both raw bytes and safely inflated `FlateDecode` streams
+  (bounded per-stream and total size to prevent decompression-bomb DoS).
+- ZIP and OOXML Office files are inspected via stdlib `zipfile` without
+  extracting anything to disk.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import io
 import re
 import zipfile
+import zlib
 from pathlib import Path
 
 _MACRO_EXTENSIONS = frozenset({".docm", ".dotm", ".xlsm", ".xltm", ".xlam", ".pptm", ".potm"})
@@ -19,6 +21,50 @@ _EXEC_EXTENSIONS = frozenset(
 _OOXML_EXTENSIONS = frozenset({".docx", ".xlsx", ".pptx", ".docm", ".xlsm", ".pptm"})
 _JS_SHORT_RE = re.compile(rb"/JS(?:\s|\(|<|/|$)")
 _AA_SHORT_RE = re.compile(rb"/AA(?:\s|<<|/|$)")
+_PDF_STREAM_RE = re.compile(rb"stream\r?\n(.*?)\r?\n?endstream", re.DOTALL)
+
+_MAX_PDF_STREAMS = 50
+_MAX_DECOMPRESSED_PER_STREAM = 2 * 1024 * 1024  # 2 MiB safety cap
+
+
+def _scan_pdf_markers(buf: bytes, *, in_compressed_stream: bool = False) -> list[str]:
+    flags: list[str] = []
+    suffix = "_COMPRESSED" if in_compressed_stream else ""
+    if b"/JavaScript" in buf:
+        flags.append(f"PDF_JAVASCRIPT{suffix}")
+    elif _JS_SHORT_RE.search(buf):
+        flags.append(f"PDF_JS_ACTION{suffix}")
+    if b"/OpenAction" in buf:
+        flags.append(f"PDF_OPEN_ACTION{suffix}")
+    if _AA_SHORT_RE.search(buf):
+        flags.append(f"PDF_ADDITIONAL_ACTION{suffix}")
+    if b"/Launch" in buf:
+        flags.append(f"PDF_LAUNCH_ACTION{suffix}")
+    if b"/EmbeddedFile" in buf:
+        flags.append(f"PDF_EMBEDDED_FILE{suffix}")
+    return flags
+
+
+def _scan_pdf_flate_streams(data: bytes) -> list[str]:
+    """Safely inflate FlateDecode-like zlib streams inside a PDF and scan for markers."""
+    flags: list[str] = []
+    for idx, match in enumerate(_PDF_STREAM_RE.finditer(data)):
+        if idx >= _MAX_PDF_STREAMS:
+            break
+        raw_stream = match.group(1)
+        if not raw_stream:
+            continue
+        try:
+            decomp = zlib.decompressobj()
+            inflated = decomp.decompress(raw_stream, _MAX_DECOMPRESSED_PER_STREAM + 1)
+        except zlib.error:
+            # Not a zlib/FlateDecode stream (e.g. raw image/binary)
+            continue
+        if len(inflated) > _MAX_DECOMPRESSED_PER_STREAM or decomp.unconsumed_tail:
+            flags.append("PDF_STREAM_EXCEEDS_CAP")
+            inflated = inflated[:_MAX_DECOMPRESSED_PER_STREAM]
+        flags.extend(_scan_pdf_markers(inflated, in_compressed_stream=True))
+    return flags
 
 
 def _check_zip_contents(filename: str, data: bytes) -> list[str]:
@@ -64,20 +110,9 @@ def inspect_attachment(filename: str, data: bytes) -> list[str]:
     elif suffixes and suffixes[-1] in _MACRO_EXTENSIONS:
         flags.append(f"MACRO_ENABLED_OFFICE ({suffixes[-1]})")
 
-    # PDF magic header or .pdf suffix
     if data[:5] == b"%PDF-" or lower.endswith(".pdf"):
-        if b"/JavaScript" in data:
-            flags.append("PDF_JAVASCRIPT")
-        elif _JS_SHORT_RE.search(data):
-            flags.append("PDF_JS_ACTION")
-        if b"/OpenAction" in data:
-            flags.append("PDF_OPEN_ACTION")
-        if _AA_SHORT_RE.search(data):
-            flags.append("PDF_ADDITIONAL_ACTION")
-        if b"/Launch" in data:
-            flags.append("PDF_LAUNCH_ACTION")
-        if b"/EmbeddedFile" in data:
-            flags.append("PDF_EMBEDDED_FILE")
+        flags.extend(_scan_pdf_markers(data, in_compressed_stream=False))
+        flags.extend(_scan_pdf_flate_streams(data))
 
     flags.extend(_check_zip_contents(name, data))
-    return flags
+    return sorted(set(flags))
