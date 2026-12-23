@@ -16,10 +16,25 @@ _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 # Match explicit http(s) URLs (including Unicode/IDN hosts)
 _URL_RE = re.compile(r"(?i)\b(https?)://([^\s<>'\"\)\]]+)")
-# Match bare domains like evil.com/login or sub.payro1l.xyz (avoid trailing punctuation)
+# Match bare domains like evil.com/login or sub.payro1l.xyz (expanded TLDs)
 _BARE_DOMAIN_RE = re.compile(
-    r"(?i)(?<![@/a-z0-9.\[])\b((?:[a-z0-9-]+\.)+(?:com|net|org|xyz|ru|io|co|info|biz|top|click|zip|mov|tk|ml|ga|cf|test|example)(?:/[^\s<>'\"\)\]]*)?)"
+    r"(?i)(?<![@/a-z0-9.\[])\b((?:[a-z0-9-]+\.)+(?:com|net|org|xyz|ru|io|co|info|biz|top|click|zip|mov|tk|ml|ga|cf|sg|ai|dev|app|bank|gov|uk|ph|cc|ws|me|shop|online|live|site|vip|icu|club|support|security|test|example)(?:/[^\s<>'\"\)\]]*)?)"
 )
+_URL_SHORTENERS = frozenset(
+    {
+        "bit.ly",
+        "tinyurl.com",
+        "t.co",
+        "lnkd.in",
+        "rb.gy",
+        "is.gd",
+        "ow.ly",
+        "goo.gl",
+        "shorturl.at",
+        "cutt.ly",
+    }
+)
+_DANGEROUS_SCHEMES = frozenset({"javascript", "data", "vbscript"})
 
 
 _TRACKING_PARAM_PREFIXES = ("utm_", "mc_", "trk", "ga_", "pk_")
@@ -320,6 +335,14 @@ def audit_html_links(
         suspicious = False
         reasons: list[str] = []
 
+        if parsed.scheme.lower() in _DANGEROUS_SCHEMES:
+            suspicious = True
+            reasons.append(f"dangerous URI scheme ({parsed.scheme.lower()}:)")
+
+        if href_host in _URL_SHORTENERS:
+            suspicious = True
+            reasons.append(f"URL shortener hides destination ({href_host})")
+
         if hw:
             suspicious = True
             reasons.append("homograph/punycode host")
@@ -444,3 +467,19 @@ def html_to_plain_text(html: str) -> str:
     parser.feed(html)
     parser.close()
     return clean_body_whitespace(strip_ansi(parser.get_text()))
+
+
+def check_body_divergence(text_plain: str, text_html: str) -> str | None:
+    """Warn if text/plain and extracted text/html share suspiciously little vocabulary."""
+    if not text_plain or not text_html:
+        return None
+    html_text = html_to_plain_text(text_html)
+    plain_words = {w for w in re.findall(r"[a-zA-Z]{4,}", text_plain.lower())}
+    html_words = {w for w in re.findall(r"[a-zA-Z]{4,}", html_text.lower())}
+    # Only flag when both parts contain meaningful prose
+    if len(plain_words) < 8 or len(html_words) < 8:
+        return None
+    overlap = len(plain_words & html_words) / min(len(plain_words), len(html_words))
+    if overlap < 0.20:
+        return f"BODY_DIVERGENCE_WARNING (text/plain vs text/html overlap={overlap:.0%})"
+    return None

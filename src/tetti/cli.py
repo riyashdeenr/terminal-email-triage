@@ -12,10 +12,15 @@ from typing import Any
 
 from tetti import __version__
 from tetti.attach_check import inspect_attachment
-from tetti.headers import DEFAULT_TRUSTED_AUTHSERV_ID, analyze_headers
+from tetti.headers import (
+    DEFAULT_FORWARD_DOMAINS,
+    DEFAULT_TRUSTED_AUTHSERV_ID,
+    analyze_headers,
+)
 from tetti.intel import check_hash, check_ip, check_url, strip_url_for_lookup
 from tetti.sanitize import (
     audit_html_links,
+    check_body_divergence,
     defang_url,
     extract_raw_urls,
     extract_urls_and_homographs,
@@ -49,14 +54,23 @@ def _analyze_all(
     do_check_ip: bool = False,
     do_check_url: bool = False,
     full_urls: bool = False,
+    use_cache: bool = True,
+    forward_domains: tuple[str, ...] = DEFAULT_FORWARD_DOMAINS,
 ):
-    h = analyze_headers(parsed.msg, trusted_authserv_id=trusted_authserv_id)
+    h = analyze_headers(
+        parsed.msg,
+        trusted_authserv_id=trusted_authserv_id,
+        trusted_forward_domains=forward_domains,
+    )
     html_links, html_homographs, shield = audit_html_links(parsed.text_html, full_urls=full_urls)
     plain_homographs = extract_urls_and_homographs(parsed.text_plain)
     all_homographs = sorted(set(html_homographs + plain_homographs))
 
     flags = list(h.flags)
     flags.extend(all_homographs)
+    div_flag = check_body_divergence(parsed.text_plain, parsed.text_html)
+    if div_flag:
+        flags.append(div_flag)
     for link in html_links:
         if link.suspicious:
             flags.append(f"HTML_LINK_MISMATCH ({link.reason})")
@@ -64,25 +78,32 @@ def _analyze_all(
     intel_lines: list[str] = []
     if do_check_ip:
         if h.origin_ip:
-            for res in check_ip(h.origin_ip):
+            for res in check_ip(h.origin_ip, use_cache=use_cache):
                 intel_lines.append(f"  - IP {res.indicator} ({res.provider}): {res.summary}")
         else:
             intel_lines.append("  - IP: (no verified origin IP to query)")
     if do_check_url:
-        raw_urls = extract_raw_urls(parsed.text_plain)
+        # Prioritize suspicious / redirector links before benign header/logo links
+        prioritized: list[str] = []
         for link in html_links:
-            if link.href_raw and link.href_raw.lower().startswith(("http://", "https://")):
-                if link.href_raw not in raw_urls:
-                    raw_urls.append(link.href_raw)
-        if not raw_urls:
+            if (link.suspicious or link.is_redirector) and link.href_raw.lower().startswith(("http://", "https://")):
+                prioritized.append(link.href_raw)
+        for u in extract_raw_urls(parsed.text_plain):
+            if u not in prioritized:
+                prioritized.append(u)
+        for link in html_links:
+            if link.href_raw.lower().startswith(("http://", "https://")) and link.href_raw not in prioritized:
+                prioritized.append(link.href_raw)
+
+        if not prioritized:
             intel_lines.append("  - URL: (no explicit http/https URLs found)")
         seen_stripped: set[str] = set()
-        for raw_url in raw_urls:
+        for raw_url in prioritized:
             stripped = strip_url_for_lookup(raw_url)
             if stripped in seen_stripped:
                 continue
             seen_stripped.add(stripped)
-            res = check_url(raw_url)
+            res = check_url(raw_url, use_cache=use_cache)
             intel_lines.append(f"  - URL {defang_url(stripped)} ({res.provider}): {res.summary}")
             if len(seen_stripped) >= 5:
                 break
@@ -196,12 +217,19 @@ def format_report(
 
 
 def _emit_report(parsed: ParsedMessage, args: argparse.Namespace) -> None:
+    fwd_domains = (
+        tuple(d.strip().lower() for d in args.forward_domain.split(",") if d.strip())
+        if args.forward_domain
+        else DEFAULT_FORWARD_DOMAINS
+    )
     h, flags, html_links, intel_lines, shield = _analyze_all(
         parsed,
         args.trusted_authserv,
         do_check_ip=args.check_ip,
         do_check_url=args.check_url,
         full_urls=args.full_urls,
+        use_cache=not args.no_cache,
+        forward_domains=fwd_domains,
     )
     if args.json:
         print(json.dumps(build_json_payload(parsed, h, flags, html_links, shield), indent=2))
@@ -273,7 +301,7 @@ def _cmd_attach(args: argparse.Namespace) -> int:
         print("Static flags: (none)")
 
     if args.check_hash:
-        res = check_hash(digest)
+        res = check_hash(digest, use_cache=not args.no_cache)
         print(f"Intel ({res.provider}): {res.summary}")
 
     if args.download is not None:
@@ -364,6 +392,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_TRUSTED_AUTHSERV_ID,
         help=f"Trusted Authentication-Results authserv-id (default: {DEFAULT_TRUSTED_AUTHSERV_ID}).",
     )
+    parser.add_argument(
+        "--forward-domain",
+        default=None,
+        help="Comma-separated trusted forwarding domain(s) for Cloudflare cfbounces+ (default: rahmanr.com).",
+    )
+    parser.add_argument("--no-cache", action="store_true", help="Bypass 24h local intel cache.")
     parser.add_argument("--check-ip", action="store_true", help="Opt-in IP lookup (AbuseIPDB/VT).")
     parser.add_argument("--check-url", action="store_true", help="Opt-in URL lookup (VT, query stripped).")
     parser.add_argument(

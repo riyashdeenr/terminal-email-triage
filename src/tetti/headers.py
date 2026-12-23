@@ -10,11 +10,34 @@ from email.message import EmailMessage
 from email.utils import parseaddr, parsedate_to_datetime
 
 DEFAULT_TRUSTED_AUTHSERV_ID = "mx.google.com"
+DEFAULT_FORWARD_DOMAINS: tuple[str, ...] = ("rahmanr.com",)
 
 _IPV4_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
 _IPV6_RE = re.compile(r"\b([0-9a-fA-F:]{2,39})\b")
 _AUTH_RESULT_RE = re.compile(r"\b(spf|dkim|dmarc)\s*=\s*([a-zA-Z0-9_-]+)", re.IGNORECASE)
 _INTERNAL_GOOGLE_HOST_RE = re.compile(r"(?:^|\.)(?:google\.com|gmail\.com|googlemail\.com)$", re.IGNORECASE)
+_CLOUDFLARE_EMAIL_HOST_RE = re.compile(r"(?:^|\.)cloudflare-email\.net$", re.IGNORECASE)
+_INTERNAL_GOOGLE_IPV6_RE = re.compile(r"^2002:a05:", re.IGNORECASE)
+
+# Common impersonated brands -> expected domain substrings
+_BRAND_DOMAINS: dict[str, tuple[str, ...]] = {
+    "paypal": ("paypal.com",),
+    "google": ("google.com", "gmail.com", "youtube.com"),
+    "apple": ("apple.com", "icloud.com"),
+    "microsoft": ("microsoft.com", "office.com", "outlook.com", "live.com"),
+    "amazon": ("amazon.com", "amazon.sg", "amazonses.com", "aws.amazon.com"),
+    "cloudflare": ("cloudflare.com",),
+    "linkedin": ("linkedin.com",),
+    "trezor": ("trezor.io",),
+    "ledger": ("ledger.com",),
+    "dbs": ("dbs.com", "dbs.com.sg"),
+    "ocbc": ("ocbc.com",),
+    "uob": ("uob.com.sg", "uobgroup.com"),
+    "dhl": ("dhl.com",),
+    "fedex": ("fedex.com",),
+    "singpost": ("singpost.com",),
+}
+_DISPLAY_EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})")
 
 
 @dataclass(frozen=True)
@@ -45,6 +68,7 @@ class HeaderReport:
     dmarc: str = "MISSING"
     origin_ip: str | None = None
     origin_received_hop: str | None = None
+    relay_ip: str | None = None
     forwarded_via: str | None = None
     hops: list[ReceivedHop] = field(default_factory=list)
     flags: list[str] = field(default_factory=list)
@@ -88,16 +112,22 @@ def _is_trusted_by_host(received_line: str, trusted_authserv_id: str) -> bool:
     return False
 
 
+def _domain_matches(domain: str, allowed: tuple[str, ...]) -> bool:
+    d = domain.lower().rstrip(".")
+    return any(d == a or d.endswith("." + a) for a in allowed)
+
+
 def analyze_headers(
     msg: EmailMessage,
     trusted_authserv_id: str = DEFAULT_TRUSTED_AUTHSERV_ID,
+    trusted_forward_domains: tuple[str, ...] = DEFAULT_FORWARD_DOMAINS,
 ) -> HeaderReport:
     """Analyze sender alignment, trusted Authentication-Results, and Received hops."""
     from_raw = str(msg.get("From", "")).strip()
     reply_to_raw = str(msg.get("Reply-To", "")).strip()
     return_path_raw = str(msg.get("Return-Path", "")).strip()
 
-    _, from_addr = parseaddr(from_raw)
+    from_display, from_addr = parseaddr(from_raw)
     _, reply_to_addr = parseaddr(reply_to_raw)
     _, return_path_addr = parseaddr(return_path_raw)
     from_addr = from_addr.lower()
@@ -116,7 +146,7 @@ def analyze_headers(
         trusted_authserv_id=trusted_authserv_id,
     )
 
-    # 1. Sender alignment checks
+    # 1. Sender alignment & display-name impersonation checks
     from_dom = _domain_of(from_addr)
     reply_dom = _domain_of(reply_to_addr)
     ret_dom = _domain_of(return_path_addr)
@@ -127,19 +157,35 @@ def analyze_headers(
         else:
             report.flags.append(f"REPLY_TO_ADDRESS_DIFFERS ({from_addr} != {reply_to_addr})")
 
-    # Detect known SRS/forwarding rewrite patterns (e.g. Cloudflare Email Routing)
-    if return_path_addr.startswith("cfbounces+"):
+    # Only trust cfbounces+ SRS rewrite for configured user forwarding domains
+    if return_path_addr.startswith("cfbounces+") and _domain_matches(ret_dom, trusted_forward_domains):
         report.forwarded_via = f"Cloudflare Email Routing ({ret_dom})"
 
     if return_path_addr and from_dom and ret_dom and ret_dom != from_dom:
-        if report.forwarded_via:
-            # Expected rewrite during forwarding — don't raise a spoofing mismatch flag
-            pass
-        else:
+        if not report.forwarded_via:
             report.flags.append(f"RETURN_PATH_DOMAIN_MISMATCH ({from_dom} != {ret_dom})")
+
+    # Check display name for spoofed embedded email or known brand mismatch
+    if from_display and from_dom:
+        disp_low = from_display.lower()
+        embedded_match = _DISPLAY_EMAIL_RE.search(from_display)
+        if embedded_match:
+            claimed_dom = embedded_match.group(1).lower()
+            if claimed_dom != from_dom and not from_dom.endswith("." + claimed_dom):
+                report.flags.append(
+                    f"DISPLAY_NAME_EMAIL_MISMATCH (display claims {claimed_dom}, real sender {from_dom})"
+                )
+        for brand, expected in _BRAND_DOMAINS.items():
+            if re.search(rf"\b{re.escape(brand)}\b", disp_low):
+                if not _domain_matches(from_dom, expected):
+                    report.flags.append(
+                        f"DISPLAY_NAME_BRAND_MISMATCH (claims '{brand}', real domain '{from_dom}')"
+                    )
+                break
 
     # 2. Authentication-Results: trust ONLY the top-most header matching authserv-id
     auth_headers = msg.get_all("Authentication-Results", [])
+    unexpected_untrusted = 0
     for raw_hdr in auth_headers:
         hdr = str(raw_hdr).strip()
         authserv = hdr.split(";", 1)[0].strip().lower()
@@ -156,11 +202,14 @@ def analyze_headers(
                     report.dmarc = v
         elif authserv != trusted_authserv_id.lower():
             report.untrusted_auth_headers += 1
+            # Don't spam alert fatigue for Cloudflare's expected forwarding auth header
+            if not (report.forwarded_via and _CLOUDFLARE_EMAIL_HOST_RE.search(authserv)):
+                unexpected_untrusted += 1
 
     if not report.auth_header_found:
         report.flags.append(f"NO_TRUSTED_AUTH_RESULTS (expected {trusted_authserv_id})")
-    if report.untrusted_auth_headers > 0:
-        report.flags.append(f"UNTRUSTED_AUTH_HEADERS_IGNORED ({report.untrusted_auth_headers})")
+    if unexpected_untrusted > 0:
+        report.flags.append(f"UNTRUSTED_AUTH_HEADERS_IGNORED ({unexpected_untrusted})")
     if report.spf in {"FAIL", "SOFTFAIL"}:
         report.flags.append(f"SPF_{report.spf}")
     if report.dkim == "FAIL":
@@ -169,7 +218,7 @@ def analyze_headers(
         report.flags.append("DMARC_FAIL")
 
     # 3. Parse Received headers into a chronological hop timeline (oldest -> newest)
-    #    and walk top-down to find the origin IP at our trusted MX boundary.
+    #    Filter Google internal 2002:a05:* routing noise.
     received_headers = msg.get_all("Received", [])
     raw_hops: list[ReceivedHop] = []
     for raw_rec in received_headers:
@@ -179,6 +228,9 @@ def analyze_headers(
         from_host = from_m.group(1).rstrip(".") if from_m else "(unknown)"
         by_host = by_m.group(1).rstrip(".") if by_m else "(unknown)"
         ip = _extract_public_ip(rec)
+        # Skip noisy Google internal IPv6 hops
+        if from_host == "(unknown)" and ip and _INTERNAL_GOOGLE_IPV6_RE.match(ip):
+            continue
         trusted = _is_trusted_by_host(rec, trusted_authserv_id)
         ts: datetime | None = None
         if ";" in rec:
@@ -224,10 +276,23 @@ def analyze_headers(
             prev_ts = hop.timestamp
     report.hops = chrono_hops
 
+    # If forwarded via Cloudflare Email Routing, step one hop upstream so --check-ip
+    # inspects the actual sender IP instead of Cloudflare's relay IP.
+    if report.forwarded_via and len(chrono_hops) >= 2:
+        last_hop = chrono_hops[-1]
+        prev_hop = chrono_hops[-2]
+        if (
+            _CLOUDFLARE_EMAIL_HOST_RE.search(last_hop.from_host)
+            and _CLOUDFLARE_EMAIL_HOST_RE.search(prev_hop.by_host)
+            and prev_hop.ip
+        ):
+            report.relay_ip = last_hop.ip
+            report.origin_ip = prev_hop.ip
+
     if not report.origin_ip and received_headers:
         top_rec = " ".join(str(received_headers[0]).split())
         ip = _extract_public_ip(top_rec)
-        if ip:
+        if ip and not _INTERNAL_GOOGLE_IPV6_RE.match(ip):
             report.origin_ip = ip
             report.origin_received_hop = top_rec
             report.flags.append("ORIGIN_IP_UNVERIFIED_BOUNDARY")

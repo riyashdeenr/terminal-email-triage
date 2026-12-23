@@ -267,6 +267,8 @@ def render_plain_report(
         "  Note: PASS proves domain control only, not benign intent.",
         f"  Origin IP:   {h.origin_ip or '(not determined)'}",
     ])
+    if h.relay_ip:
+        lines.append(f"  Relay IP:    {h.relay_ip} (Cloudflare forwarding relay)")
     if h.hops:
         lines.append("  Hop Timeline (oldest -> trusted MX):")
         for hop in h.hops:
@@ -395,6 +397,8 @@ def print_rich_report(
         "ORIGIN IP",
         Text(h.origin_ip, style=f"bold {C_CYAN}") if h.origin_ip else Text("(not determined)", style=C_DIM),
     )
+    if h.relay_ip:
+        grid.add_row("RELAY IP", Text(f"{h.relay_ip} (Cloudflare forwarding relay)", style=C_DIM))
     if h.hops:
         hop_text = Text()
         for i, hop in enumerate(h.hops):

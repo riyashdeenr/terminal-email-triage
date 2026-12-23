@@ -111,6 +111,8 @@ def check_ip(
     cache_path: Path = DEFAULT_CACHE_PATH,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
     config_path: Path = DEFAULT_CONFIG_PATH,
+    *,
+    use_cache: bool = True,
 ) -> list[IntelResult]:
     """Query AbuseIPDB and/or VirusTotal for a public IP address (opt-in)."""
     results: list[IntelResult] = []
@@ -128,7 +130,7 @@ def check_ip(
 
     if abuse_key:
         key = f"abuseipdb:ip:{ip}"
-        cached = _cache_get(cache_path, key, ttl_seconds)
+        cached = _cache_get(cache_path, key, ttl_seconds) if use_cache else None
         if cached:
             results.append(IntelResult(ip, "AbuseIPDB", "cached", f"{cached['summary']} [cached]"))
         else:
@@ -152,7 +154,7 @@ def check_ip(
 
     if vt_key:
         key = f"vt:ip:{ip}"
-        cached = _cache_get(cache_path, key, ttl_seconds)
+        cached = _cache_get(cache_path, key, ttl_seconds) if use_cache else None
         if cached:
             results.append(IntelResult(ip, "VirusTotal", "cached", f"{cached['summary']} [cached]"))
         else:
@@ -184,6 +186,8 @@ def check_url(
     cache_path: Path = DEFAULT_CACHE_PATH,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
     config_path: Path = DEFAULT_CONFIG_PATH,
+    *,
+    use_cache: bool = True,
 ) -> IntelResult:
     """Query VirusTotal for a URL with query string & fragment stripped first."""
     safe_url = strip_url_for_lookup(url)
@@ -197,7 +201,7 @@ def check_url(
         )
 
     key = f"vt:url:{safe_url}"
-    cached = _cache_get(cache_path, key, ttl_seconds)
+    cached = _cache_get(cache_path, key, ttl_seconds) if use_cache else None
     if cached:
         return IntelResult(safe_url, "VirusTotal", "cached", f"{cached['summary']} [cached]")
 
@@ -218,7 +222,7 @@ def check_url(
         return IntelResult(safe_url, "VirusTotal", "ok", summary)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
-            return IntelResult(safe_url, "VirusTotal", "not_found", "No existing VT report (not submitted)")
+            return IntelResult(safe_url, "VirusTotal", "not_found", "No VT report yet (NOT confirmed safe)")
         return IntelResult(safe_url, "VirusTotal", "error", f"HTTP {exc.code}")
     except Exception as exc:
         return IntelResult(safe_url, "VirusTotal", "error", str(exc))
@@ -229,6 +233,8 @@ def check_hash(
     cache_path: Path = DEFAULT_CACHE_PATH,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
     config_path: Path = DEFAULT_CONFIG_PATH,
+    *,
+    use_cache: bool = True,
 ) -> IntelResult:
     """Query VirusTotal by SHA256 hash only (never uploads attachment bytes)."""
     digest = sha256_hex.strip().lower()
@@ -242,7 +248,7 @@ def check_hash(
         )
 
     key = f"vt:hash:{digest}"
-    cached = _cache_get(cache_path, key, ttl_seconds)
+    cached = _cache_get(cache_path, key, ttl_seconds) if use_cache else None
     if cached:
         return IntelResult(digest, "VirusTotal", "cached", f"{cached['summary']} [cached]")
 
@@ -262,7 +268,7 @@ def check_hash(
         return IntelResult(digest, "VirusTotal", "ok", summary)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
-            return IntelResult(digest, "VirusTotal", "not_found", "Hash not found on VT (file NOT uploaded)")
+            return IntelResult(digest, "VirusTotal", "not_found", "Hash not on VT yet (NOT confirmed safe; file NOT uploaded)")
         return IntelResult(digest, "VirusTotal", "error", f"HTTP {exc.code}")
     except Exception as exc:
         return IntelResult(digest, "VirusTotal", "error", str(exc))

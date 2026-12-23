@@ -277,13 +277,18 @@ class GmailSource:
         return len(msg_ids)
 
     def move_to_trash(self, msg_ids: list[str]) -> int:
-        """Move matching messages to Trash (never permanent delete)."""
+        """Move matching messages to Trash via batchModify (never permanent delete)."""
+        if not msg_ids:
+            return 0
         service = self._get_service()
-        count = 0
-        for msg_id in msg_ids:
-            service.users().messages().trash(userId="me", id=msg_id).execute()
-            count += 1
-        return count
+        chunk_size = 500
+        for start in range(0, len(msg_ids), chunk_size):
+            chunk = msg_ids[start : start + chunk_size]
+            service.users().messages().batchModify(
+                userId="me",
+                body={"ids": chunk, "addLabelIds": ["TRASH"], "removeLabelIds": ["INBOX"]},
+            ).execute()
+        return len(msg_ids)
 
     def list_labels(self) -> list[dict[str, str]]:
         """List Gmail labels/folders (works with gmail.readonly)."""
