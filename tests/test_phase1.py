@@ -88,7 +88,8 @@ class TestPhase1(unittest.TestCase):
     def test_load_api_keys_from_intel_json_with_env_override(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cfg = Path(td) / "intel.json"
-            cfg.write_text('{"abuseipdb_api_key": "file-abuse", "vt_api_key": "file-vt"}', encoding="utf-8")
+            # Write with UTF-8 BOM to mimic Windows PowerShell / Notepad
+            cfg.write_text('{"abuseipdb_api_key": "file-abuse", "vt_api_key": "file-vt"}', encoding="utf-8-sig")
             with mock.patch.dict(os.environ, {}, clear=True):
                 self.assertEqual(intel._load_api_keys(cfg), ("file-abuse", "file-vt"))
             with mock.patch.dict(os.environ, {"VT_API_KEY": "env-vt"}, clear=True):

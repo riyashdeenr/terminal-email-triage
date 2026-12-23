@@ -32,7 +32,7 @@ def _load_api_keys(config_path: Path = DEFAULT_CONFIG_PATH) -> tuple[str, str]:
     file_cfg: dict[str, Any] = {}
     try:
         if config_path.is_file():
-            loaded = json.loads(config_path.read_text(encoding="utf-8"))
+            loaded = json.loads(config_path.read_text(encoding="utf-8-sig"))
             if isinstance(loaded, dict):
                 file_cfg = loaded
     except Exception:
