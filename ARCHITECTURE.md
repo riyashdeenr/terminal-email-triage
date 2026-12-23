@@ -22,7 +22,7 @@ This document records the threat model, residual risks, decoupled adapter design
 ### Explicitly Out of Scope (Known Residual Risks)
 - **QR codes in images ("quishing"):** Invisible in text mode; planned as a possible opt-in offline decoder after hardening.
 - **Compressed PDF `FlateDecode` object streams:** `attach_check.py` checks raw PDF markers (`/JavaScript`, `/OpenAction`, `/Launch`, `/EmbeddedFile`) and inspects `.zip`/OOXML contents via stdlib `zipfile`, but does not decompress PDF streams.
-- **CSS hidden/invisible text:** No full CSS layout engine; `BODY_DIVERGENCE_WARNING` catches obvious `text/plain` vs `text/html` mismatches, but subtle white-on-white or zero-font-size lures can evade text-only checks.
+- **CSS hidden/invisible text (partial):** Inline styles (`display:none`, `visibility:hidden`, `opacity:0`, `font-size:0`/`1px`, `color==background`, `color:transparent`) and `BODY_DIVERGENCE_WARNING` are flagged in **Privacy Shield**, but computed styles from external/complex `<style>` rules require a full layout engine and remain out of scope.
 - **OS-level disk artifacts:** Pagefile/swap, terminal scrollback, and shell transcript logs can still touch disk even when TETTI itself writes 0 bytes.
 - **Full automated sandboxing:** TETTI flags risk and quarantines files; detonating or sanitizing suspicious PDFs/binaries belongs in Dangerzone or an isolated VM.
 - **Full mail-client features (compose/reply/send/drafts):** Intentionally excluded from v1 (belongs in optional Phase 2 Himalaya).

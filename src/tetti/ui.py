@@ -231,6 +231,9 @@ def _shield_summary_text(shield: PrivacyShield) -> str:
         )
     if shield.redirectors:
         parts.append(f"{shield.redirectors} redirector{'s' if shield.redirectors != 1 else ''} flagged")
+    if shield.hidden_text_blocks:
+        reasons = ", ".join(shield.hidden_text_reasons)
+        parts.append(f"{shield.hidden_text_blocks} hidden-text block{'s' if shield.hidden_text_blocks != 1 else ''} ({reasons})")
     if shield.tracker_vendors:
         parts.append(f"vendors: {', '.join(shield.tracker_vendors)}")
     if not parts:

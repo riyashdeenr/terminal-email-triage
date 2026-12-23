@@ -88,6 +88,38 @@ class PrivacyShield:
     tracking_params_hidden: int = 0
     redirectors: int = 0
     tracker_vendors: tuple[str, ...] = ()
+    hidden_text_blocks: int = 0
+    hidden_text_reasons: tuple[str, ...] = ()
+
+
+_CSS_PROP_RE = re.compile(r"([a-zA-Z-]+)\s*:\s*([^;]+)")
+
+
+def _detect_inline_hidden_css(style_attr: str) -> str | None:
+    """Return a short reason if inline CSS hides text (phishing / prompt-injection cue)."""
+    if not style_attr:
+        return None
+    props: dict[str, str] = {}
+    for k, v in _CSS_PROP_RE.findall(style_attr):
+        props[k.strip().lower()] = v.strip().lower().replace("!important", "").strip()
+
+    if props.get("display") == "none":
+        return "display:none"
+    if props.get("visibility") == "hidden":
+        return "visibility:hidden"
+    opacity = props.get("opacity", "")
+    if opacity in {"0", "0.0", "0.00", ".0"}:
+        return "opacity:0"
+    font_size = props.get("font-size", "").replace(" ", "")
+    if font_size in {"0", "0px", "0pt", "0em", "0rem", "1px", "1pt"}:
+        return f"font-size:{font_size}"
+    color = props.get("color", "").replace(" ", "")
+    bg = (props.get("background-color") or props.get("background") or "").replace(" ", "")
+    if color and bg and color == bg:
+        return "color==background"
+    if color in {"transparent"}:
+        return "color:transparent"
+    return None
 
 
 _TRACKER_VENDOR_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -233,8 +265,12 @@ class _LinkExtractor(HTMLParser):
         self.remote_images: int = 0
         self.likely_pixels: int = 0
         self.external_css: int = 0
+        self.hidden_text_blocks: int = 0
+        self.hidden_text_reasons: set[str] = set()
         self._in_a = False
         self._in_style = False
+        self._hidden_stack: list[str | None] = []
+        self._hidden_has_text: list[bool] = []
         self._current_href = ""
         self._current_text: list[str] = []
 
@@ -264,6 +300,11 @@ class _LinkExtractor(HTMLParser):
                     self.likely_pixels += 1
             return
 
+        if t not in {"br", "hr", "meta", "link", "input"}:
+            reason = _detect_inline_hidden_css(style_attr)
+            self._hidden_stack.append(reason)
+            self._hidden_has_text.append(False)
+
         if t == "a":
             href = attr_map.get("href", "").strip()
             self._in_a = True
@@ -273,6 +314,12 @@ class _LinkExtractor(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._in_style:
             self.external_css += len(_CSS_EXT_URL_RE.findall(data))
+            return
+        if data and data.strip():
+            for idx in range(len(self._hidden_stack) - 1, -1, -1):
+                if self._hidden_stack[idx] is not None:
+                    self._hidden_has_text[idx] = True
+                    break
         if self._in_a:
             self._current_text.append(data)
 
@@ -280,13 +327,20 @@ class _LinkExtractor(HTMLParser):
         t = tag.lower()
         if t == "style":
             self._in_style = False
-        elif t == "a" and self._in_a:
+            return
+        if t == "a" and self._in_a:
             text = " ".join("".join(self._current_text).split())
             if self._current_href:
                 self.links.append((text, self._current_href))
             self._in_a = False
             self._current_href = ""
             self._current_text = []
+        if t not in {"br", "hr", "meta", "link", "input"} and self._hidden_stack:
+            reason = self._hidden_stack.pop()
+            has_text = self._hidden_has_text.pop()
+            if reason and has_text:
+                self.hidden_text_blocks += 1
+                self.hidden_text_reasons.add(reason)
 
 
 def audit_html_links(
@@ -384,6 +438,8 @@ def audit_html_links(
         tracking_params_hidden=total_hidden_params,
         redirectors=redirectors,
         tracker_vendors=tuple(sorted(vendors)),
+        hidden_text_blocks=parser.hidden_text_blocks,
+        hidden_text_reasons=tuple(sorted(parser.hidden_text_reasons)),
     )
     return findings, sorted(set(homograph_warnings)), shield
 
