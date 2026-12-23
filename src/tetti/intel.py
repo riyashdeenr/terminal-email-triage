@@ -21,9 +21,30 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+DEFAULT_CONFIG_PATH = Path.home() / ".config" / "tetti" / "intel.json"
 DEFAULT_CACHE_PATH = Path.home() / ".cache" / "tetti" / "intel_cache.json"
 DEFAULT_TTL_SECONDS = 24 * 60 * 60  # 24 hours
 _HTTP_TIMEOUT = 15
+
+
+def _load_api_keys(config_path: Path = DEFAULT_CONFIG_PATH) -> tuple[str, str]:
+    """Return (abuseipdb_key, vt_key), checking env vars first, then ~/.config/tetti/intel.json."""
+    file_cfg: dict[str, Any] = {}
+    try:
+        if config_path.is_file():
+            loaded = json.loads(config_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                file_cfg = loaded
+    except Exception:
+        file_cfg = {}
+
+    abuse_key = os.environ.get("ABUSEIPDB_API_KEY", "").strip() or str(
+        file_cfg.get("abuseipdb_api_key", "")
+    ).strip()
+    vt_key = os.environ.get("VT_API_KEY", "").strip() or str(
+        file_cfg.get("vt_api_key", "")
+    ).strip()
+    return abuse_key, vt_key
 
 
 @dataclass(frozen=True)
@@ -89,11 +110,11 @@ def check_ip(
     ip: str,
     cache_path: Path = DEFAULT_CACHE_PATH,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    config_path: Path = DEFAULT_CONFIG_PATH,
 ) -> list[IntelResult]:
     """Query AbuseIPDB and/or VirusTotal for a public IP address (opt-in)."""
     results: list[IntelResult] = []
-    abuse_key = os.environ.get("ABUSEIPDB_API_KEY", "").strip()
-    vt_key = os.environ.get("VT_API_KEY", "").strip()
+    abuse_key, vt_key = _load_api_keys(config_path)
 
     if not abuse_key and not vt_key:
         return [
@@ -101,7 +122,7 @@ def check_ip(
                 indicator=ip,
                 provider="intel",
                 status="no_key",
-                summary="Set ABUSEIPDB_API_KEY and/or VT_API_KEY to enable IP lookups.",
+                summary="Set ABUSEIPDB_API_KEY / VT_API_KEY or ~/.config/tetti/intel.json to enable IP lookups.",
             )
         ]
 
@@ -162,16 +183,17 @@ def check_url(
     url: str,
     cache_path: Path = DEFAULT_CACHE_PATH,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    config_path: Path = DEFAULT_CONFIG_PATH,
 ) -> IntelResult:
     """Query VirusTotal for a URL with query string & fragment stripped first."""
     safe_url = strip_url_for_lookup(url)
-    vt_key = os.environ.get("VT_API_KEY", "").strip()
+    _, vt_key = _load_api_keys(config_path)
     if not vt_key:
         return IntelResult(
             indicator=safe_url,
             provider="VirusTotal",
             status="no_key",
-            summary="Set VT_API_KEY to enable URL lookups.",
+            summary="Set VT_API_KEY or ~/.config/tetti/intel.json to enable URL lookups.",
         )
 
     key = f"vt:url:{safe_url}"
@@ -206,16 +228,17 @@ def check_hash(
     sha256_hex: str,
     cache_path: Path = DEFAULT_CACHE_PATH,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    config_path: Path = DEFAULT_CONFIG_PATH,
 ) -> IntelResult:
     """Query VirusTotal by SHA256 hash only (never uploads attachment bytes)."""
     digest = sha256_hex.strip().lower()
-    vt_key = os.environ.get("VT_API_KEY", "").strip()
+    _, vt_key = _load_api_keys(config_path)
     if not vt_key:
         return IntelResult(
             indicator=digest,
             provider="VirusTotal",
             status="no_key",
-            summary="Set VT_API_KEY to enable hash lookups.",
+            summary="Set VT_API_KEY or ~/.config/tetti/intel.json to enable hash lookups.",
         )
 
     key = f"vt:hash:{digest}"

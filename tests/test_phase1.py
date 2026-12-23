@@ -85,6 +85,15 @@ class TestPhase1(unittest.TestCase):
                 self.assertEqual(results[0].status, "cached")
                 self.assertIn("[cached]", results[0].summary)
 
+    def test_load_api_keys_from_intel_json_with_env_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "intel.json"
+            cfg.write_text('{"abuseipdb_api_key": "file-abuse", "vt_api_key": "file-vt"}', encoding="utf-8")
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(intel._load_api_keys(cfg), ("file-abuse", "file-vt"))
+            with mock.patch.dict(os.environ, {"VT_API_KEY": "env-vt"}, clear=True):
+                self.assertEqual(intel._load_api_keys(cfg), ("file-abuse", "env-vt"))
+
 
 if __name__ == "__main__":
     unittest.main()
