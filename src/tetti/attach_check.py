@@ -21,7 +21,7 @@ _EXEC_EXTENSIONS = frozenset(
 _OOXML_EXTENSIONS = frozenset({".docx", ".xlsx", ".pptx", ".docm", ".xlsm", ".pptm"})
 _JS_SHORT_RE = re.compile(rb"/JS(?:\s|\(|<|/|$)")
 _AA_SHORT_RE = re.compile(rb"/AA(?:\s|<<|/|$)")
-_PDF_STREAM_RE = re.compile(rb"stream\r?\n(.*?)\r?\n?endstream", re.DOTALL)
+_PDF_STREAM_RE = None  # Removed in favor of linear bytes.find() loop (no ReDoS)
 
 _MAX_PDF_STREAMS = 50
 _MAX_DECOMPRESSED_PER_STREAM = 2 * 1024 * 1024  # 2 MiB safety cap
@@ -45,13 +45,34 @@ def _scan_pdf_markers(buf: bytes, *, in_compressed_stream: bool = False) -> list
     return flags
 
 
+def _iter_pdf_streams(data: bytes):
+    """Linear-time scan for `stream ... endstream` blocks (no regex backtracking)."""
+    pos = 0
+    count = 0
+    while count < _MAX_PDF_STREAMS:
+        start = data.find(b"stream", pos)
+        if start == -1:
+            break
+        body_start = start + 6
+        if body_start < len(data) and data[body_start : body_start + 2] == b"\r\n":
+            body_start += 2
+        elif body_start < len(data) and data[body_start : body_start + 1] in (b"\n", b"\r"):
+            body_start += 1
+        else:
+            pos = body_start
+            continue
+        end = data.find(b"endstream", body_start)
+        if end == -1:
+            break
+        yield data[body_start:end].rstrip(b"\r\n")
+        pos = end + 9
+        count += 1
+
+
 def _scan_pdf_flate_streams(data: bytes) -> list[str]:
     """Safely inflate FlateDecode-like zlib streams inside a PDF and scan for markers."""
     flags: list[str] = []
-    for idx, match in enumerate(_PDF_STREAM_RE.finditer(data)):
-        if idx >= _MAX_PDF_STREAMS:
-            break
-        raw_stream = match.group(1)
+    for raw_stream in _iter_pdf_streams(data):
         if not raw_stream:
             continue
         try:

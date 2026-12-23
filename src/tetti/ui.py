@@ -114,7 +114,7 @@ def print_labels_table(labels: list[dict[str, str]]) -> None:
     table.add_column("LABEL", style=C_CYAN, no_wrap=True)
     table.add_column("TYPE", style=C_DIM, no_wrap=True)
     for lbl in sorted(labels, key=lambda x: (x.get("type", ""), x.get("name", "").lower())):
-        table.add_row(strip_ansi(lbl.get("name", "")), lbl.get("type", ""))
+        table.add_row(Text(strip_ansi(lbl.get("name", ""))), Text(lbl.get("type", "")))
     console.print(table)
     console.print(
         Text.assemble(
@@ -174,10 +174,10 @@ def print_envelope_table(envelopes: list[EnvelopeSummary], query: str) -> None:
         fl = ("*" if is_unread else " ") + ("@" if env.has_attachment else " ")
         subj_style = "bold white" if is_unread else ""
         table.add_row(
-            env.message_id,
-            fl,
-            _short_date(env.date),
-            _sender_domain(env.sender),
+            Text(env.message_id),
+            Text(fl),
+            Text(_short_date(env.date)),
+            Text(_sender_domain(env.sender)),
             Text(strip_ansi(env.subject), style=subj_style),
         )
 
@@ -369,7 +369,7 @@ def print_rich_report(
     grid.add_column(style=C_DIM, no_wrap=True)
     grid.add_column()
     grid.add_row("SUBJECT", Text(strip_ansi(h.subject), style="bold white"))
-    grid.add_row("DATE", strip_ansi(h.date))
+    grid.add_row("DATE", Text(strip_ansi(h.date)))
     # De-emphasize display name, highlight actual sender email/domain (anti-spoof cue)
     from_text = Text()
     clean_from = strip_ansi(h.from_raw)
@@ -382,8 +382,8 @@ def print_rich_report(
     else:
         from_text.append(clean_from, style=f"bold {C_CYAN}")
     grid.add_row("FROM", from_text)
-    grid.add_row("REPLY-TO", strip_ansi(h.reply_to_raw) or Text("(none)", style=C_DIM))
-    grid.add_row("RETURN-PATH", strip_ansi(h.return_path_raw) or Text("(none)", style=C_DIM))
+    grid.add_row("REPLY-TO", Text(strip_ansi(h.reply_to_raw)) if h.reply_to_raw else Text("(none)", style=C_DIM))
+    grid.add_row("RETURN-PATH", Text(strip_ansi(h.return_path_raw)) if h.return_path_raw else Text("(none)", style=C_DIM))
     if h.forwarded_via:
         grid.add_row("FORWARDED", Text(strip_ansi(h.forwarded_via), style=C_AMBER))
 
@@ -466,11 +466,11 @@ def print_rich_report(
             )
         )
 
-    # Opt-in Threat Intel panel
+    # Opt-in Threat Intel panel (wrap in Text to prevent Rich markup injection)
     if intel_lines:
         console.print(
             Panel(
-                "\n".join(line.strip() for line in intel_lines),
+                Text("\n".join(line.strip() for line in intel_lines)),
                 title=f"[bold {C_CYAN}]THREAT INTEL (OPT-IN)[/]",
                 title_align="left",
                 box=box.SQUARE,

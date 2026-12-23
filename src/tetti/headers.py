@@ -146,6 +146,20 @@ def analyze_headers(
         trusted_authserv_id=trusted_authserv_id,
     )
 
+    # 0. Duplicate header spoofing & malformed-header warnings
+    all_from = msg.get_all("From", [])
+    if len(all_from) > 1:
+        report.flags.append(f"MULTIPLE_FROM_HEADERS ({len(all_from)})")
+    all_reply_to = msg.get_all("Reply-To", [])
+    if len(all_reply_to) > 1:
+        report.flags.append(f"MULTIPLE_REPLY_TO_HEADERS ({len(all_reply_to)})")
+    all_return_path = msg.get_all("Return-Path", [])
+    if len(all_return_path) > 1:
+        report.flags.append(f"MULTIPLE_RETURN_PATH_HEADERS ({len(all_return_path)})")
+    malformed = msg.get_all("X-Tetti-Malformed-Header", [])
+    if malformed:
+        report.flags.append(f"MALFORMED_HEADERS_SKIPPED ({len(malformed)}: {', '.join(str(m) for m in malformed[:3])})")
+
     # 1. Sender alignment & display-name impersonation checks
     from_dom = _domain_of(from_addr)
     reply_dom = _domain_of(reply_to_addr)

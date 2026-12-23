@@ -8,6 +8,7 @@ via `fetch_attachment()`.
 from __future__ import annotations
 
 import base64
+import os
 from dataclasses import dataclass
 from email import policy
 from email.message import EmailMessage
@@ -53,8 +54,9 @@ def _build_email_message(headers: list[dict[str, str]]) -> EmailMessage:
         try:
             msg[name] = value
         except Exception:
-            # Skip malformed header values rather than failing the whole triage
-            continue
+            # Record malformed header names (CRLF-sanitized) so triage surfaces a warning
+            safe_name = str(name).replace("\r", " ").replace("\n", " ").strip()[:64] or "unknown"
+            msg["X-Tetti-Malformed-Header"] = safe_name
     return msg
 
 
@@ -180,6 +182,11 @@ class GmailSource:
 
             self.token_path.parent.mkdir(parents=True, exist_ok=True)
             self.token_path.write_text(creds.to_json(), encoding="utf-8")
+            if os.name == "posix":
+                try:
+                    os.chmod(self.token_path, 0o600)
+                except OSError:
+                    pass
 
         self._service = build("gmail", "v1", credentials=creds, cache_discovery=False)
         return self._service
@@ -268,11 +275,15 @@ class GmailSource:
         raw = data.get("data") or ""
         return _b64url_decode(raw)
 
-    def list_all_message_ids(self, query: str, max_total: int = 500) -> list[str]:
-        """Paginate across all matching message IDs using nextPageToken."""
+    def list_all_message_ids(self, query: str, max_total: int = 500) -> tuple[list[str], bool]:
+        """Paginate across matching message IDs using nextPageToken.
+
+        Returns (ids, truncated) where truncated is True if more matches exist past max_total.
+        """
         service = self._get_service()
         ids: list[str] = []
         page_token: str | None = None
+        truncated = False
         while len(ids) < max_total:
             page_size = min(100, max_total - len(ids))
             kwargs: dict[str, Any] = {"userId": "me", "q": query, "maxResults": page_size}
@@ -284,7 +295,10 @@ class GmailSource:
             page_token = resp.get("nextPageToken")
             if not page_token:
                 break
-        return ids
+        else:
+            if page_token:
+                truncated = True
+        return ids, truncated
 
     def mark_read(self, msg_ids: list[str]) -> int:
         """Remove UNREAD label (local Gmail state only; sender is NOT notified)."""

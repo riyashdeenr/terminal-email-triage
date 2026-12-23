@@ -6,6 +6,8 @@ Never downloads remote `<img src="http...">` images and never writes image bytes
 
 from __future__ import annotations
 
+import base64
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
@@ -21,6 +23,29 @@ from tetti.sanitize import (
 )
 
 _IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"})
+_DATA_URI_IMG_RE = re.compile(
+    r"""(?is)src\s*=\s*['"]?data:(image/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)['"]?"""
+)
+_MAX_DATA_URI_BYTES = 10 * 1024 * 1024  # 10 MiB safety cap
+
+
+def extract_data_uri_images(html: str) -> list[tuple[str, bytes]]:
+    """Extract inline `data:image/...;base64,...` images from HTML strictly offline."""
+    if not html:
+        return []
+    images: list[tuple[str, bytes]] = []
+    for match in _DATA_URI_IMG_RE.finditer(html):
+        mime = match.group(1).lower()
+        b64_data = "".join(match.group(2).split())
+        if len(b64_data) > (_MAX_DATA_URI_BYTES * 4 // 3) + 4:
+            continue
+        try:
+            raw = base64.b64decode(b64_data, validate=False)
+        except Exception:
+            continue
+        if raw and len(raw) <= _MAX_DATA_URI_BYTES:
+            images.append((f"inline_{len(images)} ({mime})", raw))
+    return images
 
 
 class QrDependencyError(RuntimeError):

@@ -18,7 +18,12 @@ from tetti.headers import (
     analyze_headers,
 )
 from tetti.intel import check_hash, check_ip, check_url, strip_url_for_lookup
-from tetti.qr_check import analyze_qr_payload, decode_qr_bytes, is_image_attachment
+from tetti.qr_check import (
+    analyze_qr_payload,
+    decode_qr_bytes,
+    extract_data_uri_images,
+    is_image_attachment,
+)
 from tetti.sanitize import (
     audit_html_links,
     check_body_divergence,
@@ -99,15 +104,20 @@ def _analyze_all(
         if not prioritized:
             intel_lines.append("  - URL: (no explicit http/https URLs found)")
         seen_stripped: set[str] = set()
+        skipped_urls = 0
         for raw_url in prioritized:
             stripped = strip_url_for_lookup(raw_url)
             if stripped in seen_stripped:
                 continue
+            if len(seen_stripped) >= 5:
+                skipped_urls += 1
+                seen_stripped.add(stripped)
+                continue
             seen_stripped.add(stripped)
             res = check_url(raw_url, use_cache=use_cache)
             intel_lines.append(f"  - URL {defang_url(stripped)} ({res.provider}): {res.summary}")
-            if len(seen_stripped) >= 5:
-                break
+        if skipped_urls > 0:
+            intel_lines.append(f"  - (... {skipped_urls} more unique URL(s) NOT checked; cap is 5)")
 
     return h, flags, html_links, intel_lines, shield
 
@@ -277,26 +287,30 @@ def _scan_qr_attachments(
     do_check_url: bool = False,
     use_cache: bool = True,
 ) -> int:
-    """Offline QR scan on attached/inline MIME images (never fetches remote URLs)."""
+    """Offline QR scan on MIME image attachments AND inline data:image base64 URIs."""
     img_atts = [
         (idx, att)
         for idx, att in enumerate(parsed.attachments)
         if is_image_attachment(att.filename, att.content_type)
     ]
-    if not img_atts:
-        print(f"No image attachments/inline images on {parsed.message_id} to scan for QR codes.")
+    data_uri_imgs = extract_data_uri_images(parsed.text_html)
+
+    if not img_atts and not data_uri_imgs:
+        print(f"No image attachments or inline data:image URIs on {parsed.message_id} to scan for QR codes.")
         return 0
 
-    print(f"[QR SCAN — OFFLINE] Scanning {len(img_atts)} MIME image(s) (remote URLs NOT fetched):")
+    total_imgs = len(img_atts) + len(data_uri_imgs)
+    print(f"[QR SCAN — OFFLINE] Scanning {total_imgs} embedded image(s) (remote URLs NOT fetched):")
     found_any = False
-    for idx, att in img_atts:
-        data = fetch_bytes(idx, att)
+
+    def _emit_payloads(label: str, data: bytes) -> None:
+        nonlocal found_any
         payloads = decode_qr_bytes(data)
         if not payloads:
-            print(f"  [{idx}] {strip_ansi(att.filename)}: no QR code detected")
-            continue
+            print(f"  {label}: no QR code detected")
+            return
         found_any = True
-        print(f"  [{idx}] {strip_ansi(att.filename)}: {len(payloads)} QR code(s) decoded")
+        print(f"  {label}: {len(payloads)} QR code(s) decoded")
         for raw in payloads:
             finding = analyze_qr_payload(raw, full_urls=full_urls)
             tag = "[SUSPICIOUS]" if finding.suspicious else "[QR]"
@@ -306,6 +320,12 @@ def _scan_qr_attachments(
             if do_check_url and finding.is_url:
                 res = check_url(finding.raw_payload, use_cache=use_cache)
                 print(f"          Intel ({res.provider}): {res.summary}")
+
+    for idx, att in img_atts:
+        _emit_payloads(f"[{idx}] {strip_ansi(att.filename)}", fetch_bytes(idx, att))
+    for label, raw_bytes in data_uri_imgs:
+        _emit_payloads(f"[HTML {label}]", raw_bytes)
+
     if not found_any:
         print("  (no QR payloads found)")
     return 0
@@ -314,9 +334,6 @@ def _scan_qr_attachments(
 def _cmd_attach(args: argparse.Namespace) -> int:
     source = GmailSource()
     parsed = source.fetch_message(args.msg_id)
-    if not parsed.attachments:
-        print(f"No attachments on message {args.msg_id}.")
-        return 0
 
     if args.scan_qr:
         return _scan_qr_attachments(
@@ -326,6 +343,10 @@ def _cmd_attach(args: argparse.Namespace) -> int:
             do_check_url=args.check_url,
             use_cache=not args.no_cache,
         )
+
+    if not parsed.attachments:
+        print(f"No attachments on message {args.msg_id}.")
+        return 0
 
     if args.hash is None and args.download is None:
         print(f"Attachments on {args.msg_id} (NOT downloaded):")
@@ -359,8 +380,12 @@ def _cmd_attach(args: argparse.Namespace) -> int:
     if args.download is not None:
         quarantine_dir = Path("quarantine")
         quarantine_dir.mkdir(parents=True, exist_ok=True)
-        out_name = f"{_safe_filename(args.msg_id)}_{_safe_filename(att.filename)}.quarantine"
-        out_path = quarantine_dir / out_name
+        stem = f"{_safe_filename(args.msg_id)}_{_safe_filename(att.filename)}"
+        out_path = quarantine_dir / f"{stem}.quarantine"
+        counter = 1
+        while out_path.exists():
+            out_path = quarantine_dir / f"{stem}_{counter}.quarantine"
+            counter += 1
         out_path.write_bytes(data)
         print(f"Saved:  {out_path} (quarantined with .quarantine extension)")
 
@@ -411,13 +436,15 @@ def _cmd_clean(args: argparse.Namespace) -> int:
         return 2
 
     readonly = GmailSource()
-    ids = readonly.list_all_message_ids(query=query, max_total=args.max_clean)
+    ids, truncated = readonly.list_all_message_ids(query=query, max_total=args.max_clean)
     if not ids:
         print(f"No messages matched query: {query}")
         return 0
 
     if not args.apply:
         print(f"[DRY RUN] Would move {len(ids)} message(s) to Trash for query: {query}")
+        if truncated:
+            print(f"[!] Hit --max-clean={args.max_clean} cap — MORE matching messages remain.")
         print(f"Sample IDs: {', '.join(ids[:10])}{' ...' if len(ids) > 10 else ''}")
         print("Re-run with --apply to move them to Trash (never permanently deletes).")
         return 0
@@ -425,6 +452,8 @@ def _cmd_clean(args: argparse.Namespace) -> int:
     modifier = _modify_source()
     moved = modifier.move_to_trash(ids)
     print(f"Moved {moved} message(s) to Trash for query: {query}")
+    if truncated:
+        print(f"[!] Hit --max-clean={args.max_clean} cap — re-run to handle remaining matches.")
     return 0
 
 
